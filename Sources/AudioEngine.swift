@@ -38,80 +38,26 @@ enum EngineLog {
 }
 
 /// Balance-calibration stimulus routing. Raw values are what the IOProc
-/// reads from `measurePtr` (0 = off, 1 = left, 2 = right).
+/// reads from `Controls.measure` (0 = off, 1 = left, 2 = right).
 enum MeasureChannel: Float {
     case off = 0, left = 1, right = 2
 }
 
 // MARK: - Realtime context (no allocation on the IO thread)
 
-/// Shared with the aggregate-device IOProc. The IOProc stages tap input as
-/// planar audio (applying preamp), runs the biquad chain, and writes the
-/// result to the device output buffers.
+/// Shared with the aggregate-device IOProc, which runs the chain on the tap
+/// input and copies the result to the device output buffers.
 private final class IOCtx {
-    let eq: BiquadEQ
-    let limiter: Limiter
-    let crossfeed: Crossfeed?
-    let convolver: FIRConvolver?
-    let spectrum: SpectrumTap?
-    let midSide: Bool
-    let maxFrames: Int
-    let stageL: UnsafeMutablePointer<Float>
-    let stageR: UnsafeMutablePointer<Float>
-    let outL: UnsafeMutablePointer<Float>
-    let outR: UnsafeMutablePointer<Float>
-    let preampPtr: UnsafeMutablePointer<Float>
-    let volumePtr: UnsafeMutablePointer<Float>
-    let balancePtr: UnsafeMutablePointer<Float>
-    let bypassPtr: UnsafeMutablePointer<Float>
+    let chain: RenderChain
     let peakLPtr: UnsafeMutablePointer<Float>
     let peakRPtr: UnsafeMutablePointer<Float>
-    /// Balance calibration: 0 = off, 1 = stimulus to L, 2 = to R.
-    let measurePtr: UnsafeMutablePointer<Float>
-    /// Per-exception-slot linear gains (16 fixed slots; unused slots 0).
-    let appGainPtr: UnsafeMutablePointer<Float>
-    let tone: MultiTone
     var callbackCount: UInt64 = 0
 
-    init(eq: BiquadEQ, limiter: Limiter, crossfeed: Crossfeed?,
-         convolver: FIRConvolver?, spectrum: SpectrumTap?, midSide: Bool,
-         maxFrames: Int,
-         preampPtr: UnsafeMutablePointer<Float>, volumePtr: UnsafeMutablePointer<Float>,
-         balancePtr: UnsafeMutablePointer<Float>, bypassPtr: UnsafeMutablePointer<Float>,
-         peakLPtr: UnsafeMutablePointer<Float>, peakRPtr: UnsafeMutablePointer<Float>,
-         measurePtr: UnsafeMutablePointer<Float>,
-         appGainPtr: UnsafeMutablePointer<Float>) {
-        self.eq = eq
-        self.limiter = limiter
-        self.crossfeed = crossfeed
-        self.convolver = convolver
-        self.spectrum = spectrum
-        self.midSide = midSide
-        self.maxFrames = maxFrames
-        self.preampPtr = preampPtr
-        self.volumePtr = volumePtr
-        self.balancePtr = balancePtr
-        self.bypassPtr = bypassPtr
+    init(chain: RenderChain, peakLPtr: UnsafeMutablePointer<Float>,
+         peakRPtr: UnsafeMutablePointer<Float>) {
+        self.chain = chain
         self.peakLPtr = peakLPtr
         self.peakRPtr = peakRPtr
-        self.measurePtr = measurePtr
-        self.appGainPtr = appGainPtr
-        tone = MultiTone(sampleRate: eq.sampleRate)
-        stageL = .allocate(capacity: maxFrames)
-        stageL.initialize(repeating: 0, count: maxFrames)
-        stageR = .allocate(capacity: maxFrames)
-        stageR.initialize(repeating: 0, count: maxFrames)
-        outL = .allocate(capacity: maxFrames)
-        outL.initialize(repeating: 0, count: maxFrames)
-        outR = .allocate(capacity: maxFrames)
-        outR.initialize(repeating: 0, count: maxFrames)
-    }
-
-    deinit {
-        stageL.deallocate()
-        stageR.deallocate()
-        outL.deallocate()
-        outR.deallocate()
     }
 }
 
@@ -190,12 +136,11 @@ final class AudioEngine {
     /// restart the engine (C1).
     private(set) var appExceptions: [AppException] = []
     /// Post-filter: only the exceptions that actually got a tap, in
-    /// tap-creation order. Slot i (appGainPtr, gain-only writes) and
+    /// tap-creation order. Slot i (controls.appGains, gain-only writes) and
     /// aggregate tap-list position i+1 both correspond to `realized[i]`.
     @ObservationIgnored private var realized: [AppException] = []
     @ObservationIgnored private var exceptionTapIDs: [AudioObjectID] = []
     @ObservationIgnored private var exceptionTapUUIDs: [UUID] = []
-    @ObservationIgnored private var appGainPtr: UnsafeMutablePointer<Float>?
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -204,13 +149,13 @@ final class AudioEngine {
     // macOS 26 requires a non-nil queue; nil silently registers no IOProc.
     private let ioQueue = DispatchQueue(label: "com.paraeq.io", qos: .userInteractive)
 
-    private var volumePtr: UnsafeMutablePointer<Float>?
-    private var balancePtr: UnsafeMutablePointer<Float>?
-    private var bypassPtr: UnsafeMutablePointer<Float>?
-    private var preampLinearPtr: UnsafeMutablePointer<Float>?
+    /// What the render chain should be applying; every change is sent to it.
+    /// Main thread only.
+    @ObservationIgnored private var controls = RenderChain.Controls() {
+        didSet { ioCtx?.takeUnretainedValue().chain.post(controls) }
+    }
     private var peakLPtr: UnsafeMutablePointer<Float>?
     private var peakRPtr: UnsafeMutablePointer<Float>?
-    private var measurePtr: UnsafeMutablePointer<Float>?
     private var ioCtx: Unmanaged<IOCtx>?
     private var meterTimer: Timer?
     private var meterTicks = 0
@@ -266,30 +211,20 @@ final class AudioEngine {
                 EngineLog.log("Applied device profile preset '\(preset.name)'")
             }
 
-            volumePtr = .allocate(capacity: 1)
-            volumePtr!.initialize(to: volume)
-            balancePtr = .allocate(capacity: 1)
-            balancePtr!.initialize(to: balance)
-            bypassPtr = .allocate(capacity: 1)
-            bypassPtr!.initialize(to: bypassed ? 1 : 0)
             peakLPtr = .allocate(capacity: 1)
             peakLPtr!.initialize(to: 0)
             peakRPtr = .allocate(capacity: 1)
             peakRPtr!.initialize(to: 0)
-            measurePtr = .allocate(capacity: 1)
-            measurePtr!.initialize(to: 0)
-            appGainPtr = .allocate(capacity: 16)
-            appGainPtr!.initialize(repeating: 0, count: 16)
-            preampLinearPtr = .allocate(capacity: 1)
-            preampLinearPtr!.initialize(to: 1)
+            controls = .init(volume: Double(volume), balance: Double(balance),
+                             bypassed: bypassed)
 
             let tapFormat = try createTap()
             // Seed by REALIZED order (C1/C2): slot i must line up with the
             // exception tap actually placed at aggregate position i+1, not
             // with the desired list (which may include apps whose tap
             // creation failed).
-            for (i, ex) in realized.enumerated() where i < 16 {
-                (appGainPtr! + i).pointee = ex.gainLinear
+            for (i, ex) in realized.enumerated() where i < RenderChain.appSlots {
+                controls.appGains[i] = ex.gainLinear
             }
             // Everything rate-dependent below needs the aggregate's rate, so
             // the aggregate must exist first. Auto-preamp evaluates the
@@ -300,7 +235,7 @@ final class AudioEngine {
                 tap: tapFormat.mSampleRate)
             FrequencyResponse.sampleRate = sampleRate
             if autoPreamp { computeAutoPreamp() }
-            preampLinearPtr!.pointee = powf(10.0, preamp / 20.0)
+            controls.preamp = Self.linear(dB: preamp)
             guard let eq = BiquadEQ(
                 bandsA: bands,
                 bandsB: channelMode == .linked ? nil : bandsB,
@@ -508,19 +443,13 @@ final class AudioEngine {
         }
         let spectrum = SpectrumTap(sampleRate: biquad!.sampleRate)
         spectrumTap = spectrum
-        let ctx = IOCtx(eq: biquad!,
-                        limiter: Limiter(sampleRate: biquad!.sampleRate),
-                        crossfeed: crossfeedMode == .off ? nil
-                            : Crossfeed(mode: crossfeedMode, sampleRate: biquad!.sampleRate),
-                        convolver: convolver,
-                        spectrum: spectrum,
-                        midSide: channelMode == .midSide,
-                        maxFrames: 4096,
-                        preampPtr: preampLinearPtr!, volumePtr: volumePtr!,
-                        balancePtr: balancePtr!, bypassPtr: bypassPtr!,
-                        peakLPtr: peakLPtr!, peakRPtr: peakRPtr!,
-                        measurePtr: measurePtr!,
-                        appGainPtr: appGainPtr!)
+        let chain = RenderChain(
+            eq: biquad!, limiter: Limiter(sampleRate: biquad!.sampleRate),
+            crossfeed: crossfeedMode == .off ? nil
+                : Crossfeed(mode: crossfeedMode, sampleRate: biquad!.sampleRate),
+            convolver: convolver, spectrum: spectrum,
+            midSide: channelMode == .midSide, controls: controls)
+        let ctx = IOCtx(chain: chain, peakLPtr: peakLPtr!, peakRPtr: peakRPtr!)
         let um = Unmanaged.passRetained(ctx)
         ioCtx = um
 
@@ -529,84 +458,15 @@ final class AudioEngine {
             let c = um.takeUnretainedValue()
             c.callbackCount &+= 1
 
-            // 1. Stage tap input as planar L/R
-            //    (handles interleaved or planar input layouts).
-            let bypassed = c.bypassPtr.pointee > 0.5
-            let preamp = bypassed ? 1.0 : c.preampPtr.pointee
+            // 1. Tap input → DSP → limited stereo pair (see RenderChain).
             let inABL = UnsafeMutableAudioBufferListPointer(
                 UnsafeMutablePointer(mutating: inInputData))
-            let frames = InputStaging.stage(
-                inABL: inABL, stageL: c.stageL, stageR: c.stageR,
-                appGains: c.appGainPtr, maxFrames: c.maxFrames)
+            let frames = c.chain.render(input: inABL)
             guard frames > 0 else { return }
-            // Pre-EQ spectrum sees the raw source, before preamp.
-            c.spectrum?.writePre(l: c.stageL, r: c.stageR, frames: frames)
-            if preamp != 1.0 {
-                for f in 0..<frames {
-                    c.stageL[f] *= preamp
-                    c.stageR[f] *= preamp
-                }
-            }
+            let srcL = c.chain.outL
+            let srcR = c.chain.outR
 
-            // 2. [M/S encode] → biquad chain → [M/S decode] → FIR → crossfeed
-            //    → balance + volume → lookahead limiter.
-            //    Bypass (A/B) skips all tonal stages but keeps volume/limiter.
-            if bypassed {
-                for f in 0..<frames {
-                    c.outL[f] = c.stageL[f]
-                    c.outR[f] = c.stageR[f]
-                }
-            } else {
-                if c.midSide {
-                    for f in 0..<frames {
-                        let m = (c.stageL[f] + c.stageR[f]) * 0.5
-                        let s = (c.stageL[f] - c.stageR[f]) * 0.5
-                        c.stageL[f] = m
-                        c.stageR[f] = s
-                    }
-                }
-                c.eq.process(inL: c.stageL, inR: c.stageR,
-                             outL: c.outL, outR: c.outR, frames: frames)
-                if c.midSide {
-                    for f in 0..<frames {
-                        let m = c.outL[f]
-                        let s = c.outR[f]
-                        c.outL[f] = m + s
-                        c.outR[f] = m - s
-                    }
-                }
-                c.convolver?.process(l: c.outL, r: c.outR, frames: frames)
-                c.crossfeed?.process(l: c.outL, r: c.outR, frames: frames)
-            }
-            let vol = c.volumePtr.pointee
-            let bal = c.balancePtr.pointee
-            let gL = vol * (bal > 0 ? 1 - bal : 1)
-            let gR = vol * (bal < 0 ? 1 + bal : 1)
-            if gL != 1.0 || gR != 1.0 {
-                for f in 0..<frames {
-                    c.outL[f] *= gL
-                    c.outR[f] *= gR
-                }
-            }
-            // Balance calibration: replace program audio with the multitone
-            // stimulus on one channel. Injected after balance/volume so
-            // current settings cannot skew the per-ear measurement; the
-            // limiter stays as a safety ceiling.
-            let measure = c.measurePtr.pointee
-            if measure != 0 {
-                let toL = measure == 1
-                for f in 0..<frames {
-                    let s = c.tone.next() * MeasurementSignal.injectionAmplitude
-                    c.outL[f] = toL ? s : 0
-                    c.outR[f] = toL ? 0 : s
-                }
-            }
-            c.limiter.process(l: c.outL, r: c.outR, frames: frames)
-            c.spectrum?.writePost(l: c.outL, r: c.outR, frames: frames)
-            let srcL = c.outL
-            let srcR = c.outR
-
-            // 3. Peaks + copy to device output buffers.
+            // 2. Peaks + copy to device output buffers.
             var peakL = c.peakLPtr.pointee
             var peakR = c.peakRPtr.pointee
             let outABL = UnsafeMutableAudioBufferListPointer(outOutputData)
@@ -787,7 +647,7 @@ final class AudioEngine {
         bandsB = state.bandsB
         autoPreamp = state.autoPreamp
         preamp = state.preamp
-        preampLinearPtr?.pointee = powf(10.0, state.preamp / 20.0)
+        controls.preamp = Self.linear(dB: state.preamp)
         bandStructureChanged(countChanged: countChanged)
         canUndo = history.canUndo
         canRedo = history.canRedo
@@ -837,7 +697,7 @@ final class AudioEngine {
 
     func setBalance(_ value: Float) {
         balance = value
-        balancePtr?.pointee = value
+        controls.balance = Double(value)
         scheduleSave()
     }
 
@@ -845,12 +705,12 @@ final class AudioEngine {
     /// audio on one channel while active).
     func setMeasureChannel(_ channel: MeasureChannel) {
         measureChannel = channel
-        measurePtr?.pointee = channel.rawValue
+        controls.measure = channel.rawValue
     }
 
     func setBypassed(_ on: Bool) {
         bypassed = on
-        bypassPtr?.pointee = on ? 1 : 0
+        controls.bypassed = on
     }
 
     // MARK: - App mixer (per-app exception taps)
@@ -883,7 +743,7 @@ final class AudioEngine {
             // membership restart must survive gain-only writes: restart()
             // -> start() -> createTap() rebuilds `realized` from the latest
             // `appExceptions` (set just above on every call, including
-            // gain-only ones) and reseeds appGainPtr from it, so these slot
+            // gain-only ones) and reseeds the gain slots from it, so these slot
             // writes are never lost — merely superseded by the fuller
             // rebuild. Only a NEW membership change (the `else` branch
             // below) should cancel-and-replace the pending item.
@@ -892,13 +752,11 @@ final class AudioEngine {
             // failed/dropped tap can make the two lists diverge in count.
             // For each tap that actually exists, look up its fresh gain by
             // bundleID in the incoming desired list.
-            if let p = appGainPtr {
-                for (i, ex) in realized.enumerated() {
-                    guard let match = capped.first(where: { $0.bundleID == ex.bundleID })
-                    else { continue }
-                    (p + i).pointee = match.gainLinear
-                    realized[i].gainLinear = match.gainLinear
-                }
+            for (i, ex) in realized.enumerated() where i < RenderChain.appSlots {
+                guard let match = capped.first(where: { $0.bundleID == ex.bundleID })
+                else { continue }
+                controls.appGains[i] = match.gainLinear
+                realized[i].gainLinear = match.gainLinear
             }
             return
         }
@@ -1059,13 +917,15 @@ final class AudioEngine {
 
     func setVolume(_ v: Float) {
         volume = v
-        volumePtr?.pointee = v
+        controls.volume = Double(v)
         scheduleSave()
     }
 
+    private static func linear(dB: Float) -> Double { pow(10, Double(dB) / 20) }
+
     func setPreamp(_ dB: Float) {
         preamp = dB
-        preampLinearPtr?.pointee = powf(10.0, dB / 20.0)
+        controls.preamp = Self.linear(dB: dB)
         recordEditState()
         scheduleSave()
     }
@@ -1095,7 +955,7 @@ final class AudioEngine {
         }
         let newPreamp = peakDB > 0 ? -peakDB : Float(0)
         preamp = newPreamp
-        preampLinearPtr?.pointee = powf(10.0, newPreamp / 20.0)
+        controls.preamp = Self.linear(dB: newPreamp)
     }
 
     // MARK: - Persistence
@@ -1207,18 +1067,13 @@ final class AudioEngine {
         exceptionTapIDs = []
         exceptionTapUUIDs = []
         realized = []
-        if let p = appGainPtr { p.deallocate(); appGainPtr = nil }
         ioCtx?.release(); ioCtx = nil
         spectrumTap = nil
         biquad = nil
-        if let p = volumePtr { p.deallocate(); volumePtr = nil }
-        if let p = balancePtr { p.deallocate(); balancePtr = nil }
-        if let p = bypassPtr { p.deallocate(); bypassPtr = nil }
-        if let p = preampLinearPtr { p.deallocate(); preampLinearPtr = nil }
         if let p = peakLPtr { p.deallocate(); peakLPtr = nil }
         if let p = peakRPtr { p.deallocate(); peakRPtr = nil }
-        if let p = measurePtr { p.deallocate(); measurePtr = nil }
         measureChannel = .off
+        controls.measure = 0
     }
 
     private func check(_ status: OSStatus) throws {

@@ -8,12 +8,13 @@ System audio (all apps except ParaEQ)
   → private aggregate device              (real output device = main sub-device,
                                            tap in the tap list, drift compensation)
   → single IOProc on a dedicated queue:
-      1. stage tap input as planar L/R    (interleaved or planar handled)
+      1. stage tap input as planar L/R    (interleaved or planar handled;
+                                           Float64 from here to step 3)
          → pre-EQ spectrum ring write     (mono mix, lock-free)
          → × preamp
       2. [bypass? skip 2–4]
          [Mid/Side encode]
-         vDSP_biquadm cascade chain       (per-channel coefficient sets)
+         vDSP_biquadmD cascade chain      (per-channel coefficient sets)
          [Mid/Side decode]
          FIR stage                        (GraphicEQ min-phase FIR or loaded IR,
                                            partitioned FFT convolver)
@@ -26,6 +27,15 @@ System audio (all apps except ParaEQ)
          → post-EQ spectrum ring write
       5. copy to device output buffers, track peaks
 ```
+
+Steps 1–4 are `RenderChain`, which the offline tests run too; the IOProc only
+adds the output copy and peaks. The FIR and crossfeed stages still work in
+Float32, so audio is converted around them while one is active.
+
+Settings reach the IO thread through a lock-free `Mailbox`: the main thread
+posts a complete set (`RenderChain.Controls`, or the EQ's coefficients) and the
+next callback picks it up whole. Gains and coefficients then move to their new
+values over 20 ms, so edits don't click.
 
 Key point: the tap arrives as IOProc *input* on the same callback that writes the
 device *output* — there is no ring buffer, no second audio unit, and the system
@@ -56,8 +66,8 @@ Two different update paths, deliberately:
   the only path verified not to corrupt tap/aggregate state (see gotcha 1
   below); it costs a ~50 ms audio gap.
 - **Gain-only changes** (slider drag, mute toggle) on an already-adjusted app
-  write directly into that app's preallocated gain slot — no restart, no
-  gap, safe from the IO thread's read.
+  change only that app's gain slot in `RenderChain.Controls` — no restart, no
+  gap.
 
 A 30 s grace period after an app returns to neutral (0 dB, unmuted) delays
 the teardown restart, so quick back-and-forth adjustments don't thrash the
@@ -70,7 +80,10 @@ engine (global tap, other exceptions) keeps running unaffected.
 | File | Role |
 |---|---|
 | `Sources/AudioEngine.swift` | Tap/aggregate/IOProc lifecycle, device-change handling, persistence |
-| `Sources/BiquadEQ.swift` | RBJ coefficients, crossover cascades, `vDSP_biquadm` wrapper |
+| `Sources/BiquadEQ.swift` | RBJ coefficients, crossover cascades, Float64 `vDSP_biquadmD` wrapper with gliding live edits |
+| `Sources/RenderChain.swift` | The whole per-callback DSP chain, its controls, and click-free gain ramps (`GainRamp`) |
+| `Sources/Mailbox.swift` | Lock-free latest-value handoff from the main thread to the IO thread |
+| `CAtomics/` | The two C atomics `Mailbox` needs (Swift's own need macOS 15) |
 | `Sources/Limiter.swift` | Lookahead limiter (sliding-window minimum + exponential release) |
 | `Sources/Convolution.swift` | Min-phase FIR design (cepstral) + streaming partitioned convolver |
 | `Sources/Crossfeed.swift` | Channel modes, crossfeed processor |
@@ -118,9 +131,8 @@ These cost real debugging time; do not regress them.
    after init (it inverts include/exclude semantics).
 7. **Realtime hygiene.** No allocation on the IO thread: preallocated staging
    buffers, element-wise writes into convolver history (array assignment would
-   COW-allocate), `vDSP_biquadm_SetTargetsDouble` for lock-free coefficient
-   updates. Control values are single-word floats written by the main thread
-   and read by the IO thread (word-atomic on AArch64).
+   COW-allocate), and a `Mailbox` for everything the main thread changes.
+   `testRenderingNeverAllocates` checks this, in release builds only.
 8. **Stalled aggregate after rapid create/destroy.** Quitting and relaunching
    within seconds (or many tap/aggregate cycles in one coreaudiod session —
    e.g. repeated dev deploys) can yield a start where everything reports
@@ -163,15 +175,14 @@ These cost real debugging time; do not regress them.
     by design, but easy to mistake for a bug when scripting relaunches. Use
     an AppleScript `quit` (or the Quit menu item) for deploy cycles so the
     persisted running-state matches what a real user would see.
-13. **`vDSP_biquadm_SetTargetsDouble` argument order.** The signature is
+13. **`vDSP_biquadm_SetTargets*` argument order.** The signature is
     `(start_section, start_channel, n_sections, n_channels)` — passing counts
     in the offset slots compiles and runs with no error but silently updates
     zero sections. This shipped 2026-07-05 and made every live EQ edit (band
     drag, same-layout preset switch) a no-op in the running audio, even
     though the UI and coefficient math were correct; only full chain rebuilds
     (e.g. changing band count) picked up new coefficients. Fixed on `main` at
-    `0d664eb`. Any future direct use of `vDSP_biquadm_SetTargetsDouble` /
-    `vDSP_biquadm_SetTargets` needs a test that changes one coefficient live
+    `0d664eb`. Any future direct use of these functions needs a test that changes one coefficient live
     and asserts the *audio output* changed, not just that the call returned
     `noErr`.
 14. **Debounced work + a high-frequency cancel path = silently dropped work.**
@@ -201,6 +212,13 @@ These cost real debugging time; do not regress them.
     ratio. Create the aggregate first and use its nominal rate
     (`AudioDeviceManager.processingSampleRate`). To check live, compare the
     log's `Running: … Hz` with the growth of `callbacks=` × buffer size.
+17. **vDSP does not smooth biquad edits for us.** In the Float32 functions
+    `interp_rate` is the share of the *old* value kept per sample, so the 0.005
+    used until 2.3.0 jumped 99.5 % of the way in one sample. The Float64
+    `SetTargetsDoubleD` ignores rate and threshold and always switches at once.
+    `SetCoefficientsDoubleD` also clears the filter memory, which clicks.
+    `BiquadEQ` therefore steps the coefficients itself, every 32 frames.
+    Measured on macOS 27.3.
 
 ## DSP notes
 
@@ -210,8 +228,9 @@ These cost real debugging time; do not regress them.
 - GraphicEQ FIR: target magnitude interpolated in log-frequency space on a
   16384-point grid → real cepstrum → fold → exp → minimum-phase impulse,
   half-Hann tail window. >95 % of the energy lands in the first 512 taps.
-- Convolver: uniform-partition overlap-save, 512-sample internal blocks,
-  input/output FIFOs absorb variable callback sizes (adds ~10.7 ms latency),
+- Convolver: uniform-partition overlap-save with packed real FFTs, 512-sample
+  internal blocks that absorb variable callback sizes (adds 512 samples of
+  latency, 10.7 ms at 48 kHz),
   IRs up to 131072 taps, mono or stereo.
 - Limiter: linked-stereo sliding-window minimum over the lookahead window
   (monotonic deque, O(1) amortized per sample), instant attack by construction,
@@ -242,7 +261,7 @@ These cost real debugging time; do not regress them.
 
 ## Testing
 
-`swift test` — 130+ tests covering coefficient correctness (center gains, shelf
+`swift test` — 170+ tests covering coefficient correctness (center gains, shelf
 asymptotes, crossover slopes/-3 dB/-6 dB points), the vDSP chain end-to-end
 (sine gain, transparency, per-channel independence), limiter behavior (ceiling,
 transparency, crest-factor preservation, transient catching), FIR design

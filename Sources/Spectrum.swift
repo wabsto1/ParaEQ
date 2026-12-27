@@ -68,10 +68,10 @@ final class SpectrumTap {
 
     // MARK: IO thread (realtime-safe)
 
-    func writePre(l: UnsafePointer<Float>, r: UnsafePointer<Float>, frames: Int) {
+    func writePre(l: UnsafePointer<Double>, r: UnsafePointer<Double>, frames: Int) {
         var idx = preWritePtr.pointee
         for f in 0..<frames {
-            preRing[idx & mask] = 0.5 * (l[f] + r[f])
+            preRing[idx & mask] = Float(0.5 * (l[f] + r[f]))
             idx &+= 1
         }
         preWritePtr.pointee = idx

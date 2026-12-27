@@ -7,7 +7,7 @@ import Foundation
 /// they check how filters are run, not how they are designed.
 enum ReferenceDSP {
     /// Cascaded biquads, transposed direct form II.
-    static func biquads(_ x: [Float], bands: [EQBand], sampleRate: Double) -> [Double] {
+    static func biquads(_ x: [some BinaryFloatingPoint], bands: [EQBand], sampleRate: Double) -> [Double] {
         biquads(x, sections: sections(bands, sampleRate: sampleRate))
     }
 
@@ -38,8 +38,8 @@ enum ReferenceDSP {
         return output
     }
 
-    static func biquads(_ x: [Float], sections: [BiquadCoefficients]) -> [Double] {
-        var y = x.map(Double.init)
+    static func biquads(_ x: [some BinaryFloatingPoint], sections: [BiquadCoefficients]) -> [Double] {
+        var y = x.map { Double($0) }
         for c in sections {
             var s1 = 0.0, s2 = 0.0
             y.withUnsafeMutableBufferPointer { y in
