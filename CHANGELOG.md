@@ -11,17 +11,21 @@
   highest boost, and the peak level reached before the limiter.
 - **Output protection can be turned off.** Without the limiter there is no added
   latency, and neutral settings pass samples through unchanged. Peaks over full
-  scale are then cut off. The limiter stays on by default.
+  scale are then cut off. Protection stays on by default.
 - **48 kHz reference design.** Filters normally change shape slightly with the
   device's sample rate, by up to 0.65 dB for a typical 15-band headphone profile
   and over 4 dB for a strong 16 kHz band. "Like at 48 kHz" keeps the 48 kHz curve
-  at every rate, to within 0.01 dB for those profiles. Off by default, stored
-  with presets, and written to exported files as a comment.
-- **True Peak output protection**, optional. The normal limiter only sees samples,
+  at every rate, to within 0.01 dB for those profiles. It is the default for new
+  installs, built-in presets, AutoEQ profiles and imported files. Your current
+  curve and saved presets keep their native filters. The choice is stored with
+  presets and written to exported files as a comment.
+- **True Peak output protection.** The normal limiter only sees samples,
   while the signal between them can peak higher: by 2.4 dB on a 12 kHz test tone
   and over 5 dB on very loud noise. True Peak keeps those peaks under a ceiling
   too (−1 dBTP, adjustable), with the same 5 ms of latency and a little more
-  processing. Its readings are estimates, not a certified measurement.
+  processing. It is the default for new installs; after an update you keep the
+  limiter until you change it. Its readings are estimates, not a certified
+  measurement.
 - **Compare window** for two presets, or the current EQ and no EQ. Both sides are
   aligned in time and matched in loudness, so the louder one has no advantage.
   In tests with noise, differences of up to 3.7 dB came down to 0.05 dB or less.
@@ -67,8 +71,19 @@
 - Meters and spectrum no longer keep running after the panel has been opened
   once and closed again. They now stop whenever no ParaEQ window can be seen
   (closed, minimized, hidden or fully covered) and resume when one appears.
-
 - The audio callback no longer allocates memory the first time it runs.
+- Output devices that also have inputs, such as USB interfaces and headsets: the
+  device's microphone or line input was processed instead of the system's audio.
+- Presets: saving one in L/R or Mid/Side mode no longer overwrites the other
+  channel's curve, the panel and the pop-out window no longer lose each other's
+  presets, and choosing a band layout no longer falls back to 10 bands.
+- A preset pinned to a device is also applied when ParaEQ resumes by itself after
+  login, and undo no longer skips back past it.
+- AutoEQ downloads work for headphones with spaces in their path.
+- Imported filters without a Q get Equalizer APO's defaults instead of 1.41.
+- Volume 0 is remembered instead of coming back as 100%.
+- Leaving bypass no longer plays leftovers of earlier audio.
+- Impulse responses with unusual sample rates load without a long pause.
 
 ### Changed
 - The parametric EQ, preamp, balance, volume and app mixer now work in double

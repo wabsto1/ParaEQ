@@ -20,7 +20,9 @@
 |---|---|---|
 | Loudness difference between A and B, worst of six cases | 3.7 dB | 0.05 dB |
 
-Defaults are unchanged, and so is their latency. A 15-band profile takes 18 µs per
+Phase 4 left the defaults and their latency unchanged. New installs have since moved
+to True Peak and the 48 kHz design; "default" in these reports still means the
+sample-peak limiter and native filters. A 15-band profile takes 18 µs per
 callback instead of 17 (0.7% of the deadline at 192 kHz), and 36 µs while comparing.
 
 The limiter aims for at most 0.1 dB over the ceiling. The 16× reference over ±64
@@ -30,7 +32,7 @@ finds white noise 0.24 dB over here, and up to 0.34 dB at other rates. Music has
 to nothing there. Matching was measured on noise shaped like music, with K-weighting,
 the same measure it uses. How well it agrees with listeners was not tested.
 
-Finding 3 is resolved for those who choose True Peak; the default still limits samples.
+Finding 3 is resolved with True Peak; the plain limiter still limits only samples.
 
 ## What Phase 3 changed
 

@@ -22,8 +22,8 @@ Built with SwiftUI and pure CoreAudio/Accelerate — no external dependencies.
 - **Stereo balance** (slider or typed — `0`/`C`, `L20`, `R15`), master volume, automatic, adaptive or manual **headroom** (anti-clipping)
 - **App Mixer**: per-application volume (−60…+6 dB) and mute, in a collapsible panel section — adjust one app without touching the rest
 - **Mic-based balance calibration**: a guided wizard plays a multitone test signal per channel while you hold each earcup to the Mac's microphone, detects it per-frequency (robust to fan/room noise), and applies the true L/R correction — catches worn cables, dirty plug contacts, and mismatched drivers
-- **Lookahead limiter** (5 ms lookahead, instant attack, smooth release) instead of a clipper, optionally limiting peaks between samples too (**true peak**, adjustable ceiling), or no processing at all for zero added latency
-- **Same curve at every sample rate**: optional 48 kHz reference design for treble filters
+- **Lookahead limiter** (5 ms lookahead, instant attack, smooth release) instead of a clipper, by default also limiting peaks between samples (**true peak**, adjustable ceiling), or no processing at all for zero added latency
+- **Same curve at every sample rate**: treble filters are fitted to their 48 kHz response (can be turned off)
 
 **Interface**
 - **Real-time spectrum analyzer**: pre-EQ (cyan) and post-EQ (orange) spectra drawn live behind the response curve — watch your EQ act on the actual program material
@@ -119,13 +119,13 @@ swift test   # 250+ DSP/parser/logic tests: coefficients, slopes, limiter, FIR d
 
 ## FAQ
 
-**Does it add latency?** Yes, a little. The lookahead limiter adds a fixed
-5 ms; the FIR stage (GraphicEQ or IR convolution) adds a 512-sample block on
-top (~10.7 ms at 48 kHz); normal device buffering applies either way. Total:
-roughly 5–10 ms for parametric EQ, ~16–21 ms with GraphicEQ or IR loaded.
-Inaudible for music, fine for video, may matter for rhythm games. The
-parametric-only path has no FIR in it — the stage only exists while a
-GraphicEQ curve or IR is loaded.
+**Does it add latency?** Yes, a little. The lookahead limiter adds 5 ms, unless
+you turn output protection off; the FIR stage (GraphicEQ or IR convolution)
+adds a 512-sample block on top (~10.7 ms at 48 kHz); normal device buffering
+applies either way. Total: roughly 5–10 ms for parametric EQ, ~16–21 ms with
+GraphicEQ or IR loaded. Inaudible for music, fine for video, may matter for
+rhythm games. The parametric-only path has no FIR in it — the stage only exists
+while a GraphicEQ curve or IR is loaded.
 
 **How much CPU?** A few percent with the panel closed. The spectrum analyzer
 costs more while the panel is open.

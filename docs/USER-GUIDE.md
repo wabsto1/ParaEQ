@@ -289,10 +289,10 @@ The gear beside the Pre value opens the **headroom settings**:
 - **Peak level** — the highest level before output protection in the last
   10 seconds. Above 0 dBFS the protection had to step in.
 - **Output protection** — what happens to peaks that are too high anyway:
-  - **Limiter** (default) turns them down smoothly. Below its ceiling
+  - **Limiter** turns them down smoothly. Below its ceiling
     (−0.13 dBFS) it changes nothing. It adds 5 ms.
-  - **True Peak** also limits the peaks *between* samples, to a ceiling you choose
-    (−1 dBTP by default). It adds the same 5 ms and uses a little more processing
+  - **True Peak** (default) also limits the peaks *between* samples, to a ceiling
+    you choose (−1 dBTP unless you change it). It adds the same 5 ms and uses a little more processing
     power. The settings show the highest true peak before and after it.
   - **Off** adds no latency, but peaks over full scale are cut off and distort.
     Use it with Auto and some margin. With a flat curve, full volume and centred
@@ -301,10 +301,11 @@ The gear beside the Pre value opens the **headroom settings**:
 - **Filter design** — see below.
 
 **Limiter or True Peak?** Limiter looks at samples. The analog signal between them
-can peak higher, usually by a little. Try True Peak if your DAC distorts on loud
-music, or if the sound is encoded again on its way, as with Bluetooth. If you hear
-no problem, stay with Limiter: True Peak is slightly quieter on loud music. Its
-readings are estimates, not those of a certified loudness meter.
+can peak higher, usually by a little. That can distort in some DACs, or when the
+sound is encoded again on its way, as with Bluetooth. True Peak prevents it, but is
+slightly quieter on loud music and uses a little more power. Choose Limiter if that
+matters more to you. True Peak's readings are estimates, not those of a certified
+loudness meter. If you updated from 2.3, you still have Limiter until you change it.
 
 ### Same curve at every sample rate
 
@@ -313,13 +314,14 @@ curves that is a few tenths of a dB, but a strong band around 16 kHz can differ
 by over 4 dB between 48 and 192 kHz.
 
 **Filter design → Like at 48 kHz** gives you the 48 kHz curve at every rate. The
-settings show how closely it is matched. Use it if your curve was made at 48 kHz,
-which is also what most published headphone profiles assume. **Native** is the
-default and works as in earlier versions, so existing presets don't change.
+settings show how closely it is matched. This is the default, also for the built-in
+presets, AutoEQ profiles and imported files, because most published headphone
+profiles assume 48 kHz. **Native** works as in version 2.3 and earlier.
 
-The choice belongs to the curve: presets you save remember it, and choosing a
-preset without it returns to Native. Exported files mention it in a comment that
-ParaEQ reads back. Other programs ignore that comment.
+The choice belongs to the curve, and presets you save remember it. Presets saved in
+2.3 or earlier stay Native, so they sound as before, and so does the curve you had
+when you updated. Exported files mention the choice in a comment that ParaEQ reads
+back. Other programs ignore that comment.
 
 A few extreme filters can't be matched well, mainly band passes far from their
 centre and strong cuts at 20 kHz. Bands that can't be matched at all keep their
