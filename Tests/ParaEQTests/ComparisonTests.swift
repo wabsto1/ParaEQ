@@ -300,6 +300,22 @@ final class ComparisonTests: XCTestCase {
         XCTAssertNil(first); XCTAssertNil(second); XCTAssertNil(third)
     }
 
+    /// Replaced before a callback could take it, or while callbacks stand still.
+    func testComparisonThatNeverPlayedIsFreed() throws {
+        let c = try chain()
+        weak var first: Comparison?
+        weak var second: Comparison?
+        autoreleasepool {
+            let a = comparison(.live, .reference), b = comparison(.live, .reference)
+            (first, second) = (a, b)
+            c.chain.compare(a)
+            c.chain.compare(b)
+            c.chain.compare(nil)
+        }
+        c.chain.releaseFinishedComparisons()
+        XCTAssertNil(first); XCTAssertNil(second)
+    }
+
     // MARK: With the rest of the chain
 
     /// Both sides share the limiter, also with extra level.
@@ -360,7 +376,6 @@ final class ComparisonEngineTests: XCTestCase {
         engine.keepComparisonChoice()
         engine.endComparison()
         XCTAssertNil(engine.comparison)
-        XCTAssertNil(engine.keptPreset)
     }
 
     /// Presets are heard with the headroom they would get when applied.
@@ -378,7 +393,11 @@ final class ComparisonEngineTests: XCTestCase {
         XCTAssertEqual(preampDB(boost), -2, accuracy: 0.01)
         engine.setHeadroomMode(.adaptive)
         XCTAssertEqual(preampDB(boost), 0, accuracy: 0.01)
-        XCTAssertGreaterThan(engine.comparisonSettings(.preset(boost)).adaptiveCeiling, 0.9)
+        engine.setOutputProtection(.limiter)
+        XCTAssertEqual(engine.comparisonSettings(.preset(boost)).adaptiveCeiling, Limiter.defaultCeiling, accuracy: 1e-6)
+        engine.setOutputProtection(.truePeak)
+        XCTAssertEqual(Metrics.dB(engine.comparisonSettings(.preset(boost)).adaptiveCeiling),
+                       Double(engine.truePeakCeilingDB), accuracy: 0.01)
         XCTAssertEqual(engine.comparisonSettings(.reference), .init())
         engine.setHeadroomMode(.auto)
     }

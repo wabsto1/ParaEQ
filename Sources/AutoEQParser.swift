@@ -4,13 +4,13 @@ struct AutoEQResult {
     var preamp: Float?
     var bands: [EQBand]
     var originalCount: Int
-    /// Set only by files that ParaEQ exported with a reference rate. Others
-    /// don't say, and guessing would change how they sound.
+    /// The rate the curve is meant for; nil = native. Only ParaEQ's exports
+    /// say; other files get the default, which is what most profiles assume.
     var referenceRate: Double?
 }
 
 enum AutoEQParser {
-    /// A comment to other programs, followed by the rate in Hz.
+    /// A comment to other programs, followed by the rate in Hz or "native".
     static let referenceRatePrefix = "# ParaEQ reference sample rate:"
 
     /// Parse an EqualizerAPO `GraphicEQ: f1 g1; f2 g2; …` line (AutoEQ
@@ -37,7 +37,7 @@ enum AutoEQParser {
     static func parse(_ text: String) -> AutoEQResult {
         var preamp: Float?
         var bands: [EQBand] = []
-        var referenceRate: Double?
+        var referenceRate: Double? = FilterDesign.defaultReferenceRate
 
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -92,7 +92,7 @@ enum AutoEQParser {
         // Extract Fc, Gain, Q/BW
         var frequency: Float = 1000
         var gain: Float = 0
-        var q: Float = 1.41
+        var q: Float?
 
         for i in tokens.indices {
             let upper = tokens[i].uppercased()
@@ -114,7 +114,19 @@ enum AutoEQParser {
             }
         }
 
-        return EQBand(frequency: frequency, gain: gain, q: q, filterType: filterType, enabled: enabled)
+        return EQBand(frequency: frequency, gain: gain, q: q ?? defaultQ(filterType, gain: gain), filterType: filterType, enabled: enabled)
+    }
+
+    /// What Equalizer APO uses for a filter without Q or bandwidth.
+    private static func defaultQ(_ type: FilterType, gain: Float) -> Float {
+        switch type {
+        case .lowPass, .highPass, .bandPass: return 0.7071
+        case .bandStop: return 30
+        case .lowShelf, .highShelf:     // slope 0.9
+            let a = powf(10, gain / 40)
+            return 1 / sqrtf((a + 1 / a) * (1 / 0.9 - 1) + 2)
+        default: return 1.41
+        }
     }
 
     private static func mapFilterType(_ code: String) -> FilterType {

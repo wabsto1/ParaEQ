@@ -116,6 +116,24 @@ final class SampleRateTests: XCTestCase {
         }
     }
 
+    /// Rates without a common factor use a nearby ratio instead of a table
+    /// with millions of weights.
+    func testUnusualIRRatesStayAccurate() {
+        for (source, fs) in [(44101.0, 192000.0), (768001, 44100), (8001, 768000)] {
+            let length = Int(source), peakAt = length * 9 / 10
+            var h = [Double](repeating: 0, count: length)
+            h[peakAt] = 1
+            let out = IRLoader.taps(for: .init(channels: [h], sampleRate: source), targetSampleRate: fs).taps[0]
+            // Only the part around the pulse: the rest is silence.
+            let peak = out.indices.max { abs(out[$0]) < abs(out[$1]) }!
+            XCTAssertEqual(Double(peak) / fs, 0.9 * Double(length) / source, accuracy: 3 / min(source, fs), "\(source) → \(fs)")
+            let part = Array(out[max(0, peak - 8000)..<min(out.count, peak + 8000)])
+            for freq in [20.0, 1000, 0.4 * min(source, fs)] {
+                XCTAssertEqual(responseDB(part, at: freq, sampleRate: fs), 0, accuracy: 0.001, "\(source) → \(fs) at \(freq) Hz")
+            }
+        }
+    }
+
     func testIRAtEngineRateIsUntouched() {
         let ir = ImpulseResponse(channels: [Signals.ir(amplitude: 0.1, count: 999), Signals.ir(amplitude: 0.1, count: 999, seed: 5)],
                                  sampleRate: 48000)

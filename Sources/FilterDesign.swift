@@ -17,6 +17,8 @@ struct FilterDesign: Equatable {
 
     /// Reference rates a preset may ask for.
     static let supportedReferenceRates: [Double] = [48000]
+    /// For new curves, and for profiles that don't say what they are meant for.
+    static let defaultReferenceRate = 48000.0
 
     /// The coefficients the audio engine runs for a band, and the graph shows.
     func sections(for band: EQBand) -> [BiquadCoefficients] {

@@ -89,6 +89,8 @@ final class AudioEngine {
     var bypassed = false
     /// Resolves a preset ID to a preset (wired to the PresetManager by the UI).
     var presetLookup: ((String) -> EQPreset?)?
+    /// The preset the curve started from; edits don't change it.
+    private(set) var selectedPresetID = EQPreset.flat.id
     private var lastAutoProfileID: String?
 
     /// The band set currently shown/edited in the UI.
@@ -109,7 +111,7 @@ final class AudioEngine {
     /// Extra room below full scale for auto and adaptive headroom, dB.
     private(set) var headroomMargin: Float = 0
     static let marginRange: ClosedRange<Float> = 0...12
-    private(set) var outputProtection: OutputProtection = .limiter
+    private(set) var outputProtection: OutputProtection = .truePeak
     /// Ceiling of the true-peak limiter, dBTP.
     private(set) var truePeakCeilingDB = TruePeakLimiter.defaultCeilingDB
     /// Delay added by the running chain, in samples.
@@ -117,12 +119,10 @@ final class AudioEngine {
     /// The comparison going on, if any. Never saved.
     private(set) var comparison: ComparisonSetup?
     private(set) var comparisonReading = Comparison.Reading()
-    /// Latest preset taken over from a comparison, so the UI can select it.
-    private(set) var keptPreset: KeptPreset?
     /// Highest gain of the preamp-less tonal stages at any frequency, dB.
     private(set) var peakGainDB: Double = 0
     /// Rate the bands are meant for; nil = native, whatever the engine runs at.
-    private(set) var referenceRate: Double?
+    private(set) var referenceRate: Double? = FilterDesign.defaultReferenceRate
     /// Rate the engine runs at, or last ran at.
     private(set) var sampleRate: Double = 48000
     var design: FilterDesign { FilterDesign(sampleRate: sampleRate, referenceRate: referenceRate) }
@@ -247,6 +247,7 @@ final class AudioEngine {
                let preset = presetLookup?(pid) {
                 lastAutoProfileID = pid
                 adopt(preset)
+                recordEditState()
                 EngineLog.log("Applied device profile preset '\(preset.name)'")
             }
 
@@ -510,7 +511,8 @@ final class AudioEngine {
         }
         let chain = RenderChain(
             tonal: tonalStages(eq: eq, convolver: convolver, settings: controls.tonal),
-            protection: protection, spectrum: spectrum, sampleRate: sampleRate, controls: controls)
+            protection: protection, spectrum: spectrum, sampleRate: sampleRate, controls: controls,
+            taps: 1 + exceptionTapUUIDs.count)
         latency = chain.latency
         EngineLog.log(String(format: "Latency: %d samples (%.1f ms)", latency, latencyMs))
         let ctx = IOCtx(chain: chain, levels: levelsPtr!)
@@ -667,6 +669,8 @@ final class AudioEngine {
     struct EQEditState: Equatable {
         var bands: [EQBand]
         var bandsB: [EQBand]
+        /// 0 unless manual: the other modes calculate it, also from settings
+        /// that undo leaves alone.
         var preamp: Float
         var headroomMode: HeadroomMode
         var referenceRate: Double?
@@ -674,7 +678,7 @@ final class AudioEngine {
 
     private var currentEditState: EQEditState {
         EQEditState(bands: bands, bandsB: bandsB,
-                    preamp: preamp, headroomMode: headroomMode,
+                    preamp: headroomMode == .manual ? preamp : 0, headroomMode: headroomMode,
                     referenceRate: referenceRate)
     }
 
@@ -701,7 +705,7 @@ final class AudioEngine {
         bandsB = state.bandsB
         referenceRate = state.referenceRate
         if state.headroomMode != headroomMode { switchHeadroom(to: state.headroomMode) }
-        preamp = state.preamp
+        if state.headroomMode == .manual { preamp = state.preamp }
         bandStructureChanged(countChanged: countChanged)
         canUndo = history.canUndo
         canRedo = history.canRedo
@@ -799,8 +803,6 @@ final class AudioEngine {
         var heard: ComparisonSource { showingB ? b : a }
     }
 
-    struct KeptPreset: Equatable { var id: String, count: Int }
-
     static let comparisonOffsetRange: ClosedRange<Float> = -12...12
 
     /// Compare two sources, or change those being compared. The normal path
@@ -830,7 +832,6 @@ final class AudioEngine {
         endComparison()
         if case .preset(let preset) = heard {
             applyPreset(preset)
-            keptPreset = KeptPreset(id: preset.id, count: (keptPreset?.count ?? 0) + 1)
         }
     }
 
@@ -1018,6 +1019,8 @@ final class AudioEngine {
         if let referenceRate {
             lines.append(AutoEQParser.referenceRatePrefix + String(format: " %.0f Hz", referenceRate))
             lines.append("# Other programs reproduce this curve exactly only at that rate.")
+        } else {
+            lines.append(AutoEQParser.referenceRatePrefix + " native")
         }
         // The adaptive trim depends on the music; the calculated preamp is
         // the fixed setting that comes closest.
@@ -1104,6 +1107,7 @@ final class AudioEngine {
     private func adopt(_ preset: EQPreset) {
         // Presets can come from imported files, the AutoEQ browser, or
         // persisted JSON — sanitize before anything reaches coefficient math.
+        selectedPresetID = preset.id
         let newBands = EQBand.sanitized(preset.bands)
         bands = newBands
         bandsB = newBands
@@ -1119,7 +1123,25 @@ final class AudioEngine {
         resetTrim()     // it was found with the previous curve
     }
 
+    /// The current curve was saved as this preset.
+    func markSaved(as preset: EQPreset) {
+        selectedPresetID = preset.id
+        saveState()
+    }
+
+    /// At launch. Earlier versions saved only the curve, not which preset it
+    /// came from.
+    func restoreSelectedPreset(from presets: [EQPreset]) {
+        let saved = UserDefaults.standard.string(forKey: "paraeq.selectedPreset")
+        let preset = presets.first {
+            if let saved { return $0.id == saved }
+            return EQBand.sanitized($0.bands) == bands && $0.referenceRate == referenceRate
+        }
+        selectedPresetID = (preset ?? .flat).id
+    }
+
     func setLayout(_ layout: BandLayout) {
+        selectedPresetID = EQPreset.flat.id
         let countChanged = layout.frequencies.count != bands.count
             || layout.frequencies.count != bandsB.count
         bands = makeDefaultBands(layout)
@@ -1194,7 +1216,7 @@ final class AudioEngine {
     func setOutputProtection(_ protection: OutputProtection) {
         guard protection != outputProtection else { return }
         outputProtection = protection
-        if isRunning { restart() }
+        if isRunning { restart() } else { updateHeadroom() }    // adaptive follows the ceiling
         scheduleSave()
     }
 
@@ -1230,7 +1252,7 @@ final class AudioEngine {
     private var automaticPreamp: Float { automaticPreamp(peakGainDB: peakGainDB) }
 
     private func automaticPreamp(peakGainDB: Double) -> Float {
-        -max(0, Float(peakGainDB) + headroomMargin)
+        min(0, -(Float(peakGainDB) + headroomMargin))
     }
 
     /// Re-estimate the chain's gain and apply the headroom policy. Call after
@@ -1266,6 +1288,7 @@ final class AudioEngine {
         } else {
             UserDefaults.standard.removeObject(forKey: "paraeq.graphicEQ")
         }
+        UserDefaults.standard.set(selectedPresetID, forKey: "paraeq.selectedPreset")
         UserDefaults.standard.set(channelMode.rawValue, forKey: "paraeq.channelMode")
         UserDefaults.standard.set(crossfeedMode.rawValue, forKey: "paraeq.crossfeed")
         UserDefaults.standard.set(balance, forKey: "paraeq.balance")
@@ -1297,19 +1320,27 @@ final class AudioEngine {
         if let raw = UserDefaults.standard.string(forKey: "paraeq.crossfeed"),
            let mode = CrossfeedMode(rawValue: raw) { crossfeedMode = mode }
         balance = UserDefaults.standard.float(forKey: "paraeq.balance")
-        let v = UserDefaults.standard.float(forKey: "paraeq.volume")
-        if v > 0 { volume = v }
+        if let v = UserDefaults.standard.object(forKey: "paraeq.volume") as? Float, v >= 0 { volume = v }
         headroomMode = Self.savedHeadroomMode(
             mode: UserDefaults.standard.string(forKey: "paraeq.headroomMode"),
             autoPreamp: UserDefaults.standard.object(forKey: "paraeq.autoPreamp") as? Bool)
         let margin = UserDefaults.standard.float(forKey: "paraeq.headroomMargin")
         if Self.marginRange.contains(margin) { headroomMargin = margin }
-        if let raw = UserDefaults.standard.string(forKey: "paraeq.outputProtection"),
-           let protection = OutputProtection(rawValue: raw) { outputProtection = protection }
+        // Settings from 2.3 have no protection or filter design. Whoever set
+        // something up there keeps its sound; the defaults are for new curves.
+        let upgrading = UserDefaults.standard.data(forKey: "paraeq.bands") != nil
+        if let raw = UserDefaults.standard.string(forKey: "paraeq.outputProtection") {
+            outputProtection = OutputProtection(rawValue: raw) ?? .limiter
+        } else if upgrading {
+            outputProtection = .limiter
+        }
         if let ceiling = UserDefaults.standard.object(forKey: "paraeq.truePeakCeiling") as? Float,
            TruePeakLimiter.ceilingRange.contains(ceiling) { truePeakCeilingDB = ceiling }
-        referenceRate = ReferenceRateInfo(
-            sampleRate: UserDefaults.standard.double(forKey: "paraeq.referenceRate")).usableRate
+        if let rate = UserDefaults.standard.object(forKey: "paraeq.referenceRate") as? Double {
+            referenceRate = ReferenceRateInfo(sampleRate: rate).usableRate    // 0 = native
+        } else if upgrading, bands != EQPreset.flat.bands || bandsB != EQPreset.flat.bands {
+            referenceRate = nil
+        }
         if UserDefaults.standard.object(forKey: "paraeq.showSpectrum") != nil {
             showSpectrum = UserDefaults.standard.bool(forKey: "paraeq.showSpectrum")
         }

@@ -32,6 +32,7 @@ final class InputStagingTests: XCTestCase {
     private func runStage(
         _ buffers: [(channels: Int, samples: [Float])],
         gains: [Float] = [],
+        tapChannels: Int? = nil,
         maxFrames: Int = 64
     ) -> (l: [Float], r: [Float], frames: Int) {
         let sl = UnsafeMutablePointer<Double>.allocate(capacity: maxFrames)
@@ -44,10 +45,20 @@ final class InputStagingTests: XCTestCase {
         var frames = 0
         withABL(buffers) { abl in
             frames = InputStaging.stage(
-                inABL: abl, stageL: sl, stageR: sr, appGains: &g, maxFrames: maxFrames)
+                inABL: abl, stageL: sl, stageR: sr, appGains: &g, tapChannels: tapChannels, maxFrames: maxFrames)
         }
         return (UnsafeBufferPointer(start: sl, count: frames).map(Float.init),
                 UnsafeBufferPointer(start: sr, count: frames).map(Float.init), frames)
+    }
+
+    /// The aggregate lists the output device's own inputs before the taps.
+    func testDeviceInputsAreSkipped() {
+        let global: [Float] = [1, 10, 2, 20], app: [Float] = [100, 200, 100, 200]
+        for device in [[], [(1, [7, 7])], [(2, [7, 8, 7, 8])], [(1, [7, 7]), (2, [7, 8, 7, 8])]] as [[(channels: Int, samples: [Float])]] {
+            let r = runStage(device + [(2, global), (2, app)], gains: [1], tapChannels: 4)
+            XCTAssertEqual(r.l, [101, 102], "\(device.count) device streams")
+            XCTAssertEqual(r.r, [210, 220])
+        }
     }
 
     func testSingleInterleavedStereoBuffer() {

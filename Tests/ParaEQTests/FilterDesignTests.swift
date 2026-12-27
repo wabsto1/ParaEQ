@@ -163,7 +163,11 @@ final class ReferenceRateStorageTests: XCTestCase {
         let old = try JSONDecoder().decode(EQPreset.self, from: json)
         XCTAssertNil(old.reference)
         XCTAssertNil(old.referenceRate)
-        XCTAssertTrue(EQPreset.builtIn.allSatisfy { $0.referenceRate == nil })
+    }
+
+    func testBuiltInPresetsUseTheDefaultDesign() {
+        XCTAssertTrue(FilterDesign.supportedReferenceRates.contains(FilterDesign.defaultReferenceRate))
+        XCTAssertTrue(EQPreset.builtIn.allSatisfy { $0.referenceRate == FilterDesign.defaultReferenceRate })
     }
 
     func testPresetRoundTrip() throws {
@@ -189,8 +193,12 @@ final class ReferenceRateStorageTests: XCTestCase {
 
     @MainActor
     func testEngineTakesTheRateFromThePresetAndUndoRestoresIt() {
+        // Saved as native. Switching here instead would merge with the next
+        // edit into one undo step.
+        UserDefaults.standard.set(0.0, forKey: "paraeq.referenceRate")
+        defer { UserDefaults.standard.removeObject(forKey: "paraeq.referenceRate") }
         let engine = AudioEngine()
-        engine.setReferenceRate(nil)
+        XCTAssertNil(engine.referenceRate)
         var preset = EQPreset(id: "x", name: "New", bands: Profiles.headphone)
         preset.reference = ReferenceRateInfo(sampleRate: 48000)
         engine.applyPreset(preset)
@@ -200,7 +208,7 @@ final class ReferenceRateStorageTests: XCTestCase {
         XCTAssertNil(engine.referenceRate)
         engine.redoEdit()
         XCTAssertEqual(engine.referenceRate, 48000)
-        engine.applyPreset(.flat)
+        engine.applyPreset(EQPreset(id: "y", name: "Old", bands: Profiles.flat))
         XCTAssertNil(engine.referenceRate, "a native preset must play natively")
     }
 
@@ -214,7 +222,9 @@ final class ReferenceRateStorageTests: XCTestCase {
         XCTAssertEqual(parsed.referenceRate, 48000)
         XCTAssertEqual(parsed.bands.count, Profiles.headphone.count)
 
-        XCTAssertNil(AutoEQParser.parse("Preamp: -3 dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB Q 1").referenceRate)
+        XCTAssertEqual(AutoEQParser.parse("Preamp: -3 dB\nFilter 1: ON PK Fc 100 Hz Gain 3 dB Q 1").referenceRate,
+                       48000, "a file that doesn't say gets the default")
+        XCTAssertNil(AutoEQParser.parse(AutoEQParser.referenceRatePrefix + " native").referenceRate)
         XCTAssertNil(AutoEQParser.parse(AutoEQParser.referenceRatePrefix + " 12345 Hz").referenceRate)
         XCTAssertNil(AutoEQParser.parse(AutoEQParser.referenceRatePrefix).referenceRate)
     }

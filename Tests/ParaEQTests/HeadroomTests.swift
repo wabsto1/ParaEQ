@@ -170,6 +170,23 @@ final class AdaptiveHeadroomTests: XCTestCase {
         XCTAssertEqual(Metrics.dB(Double(c.levels.trim)), AdaptiveTrim.lowestDB, accuracy: 1e-4, "there is a floor")
     }
 
+    /// Switching to a manual preamp at the held level must not dip on the way.
+    func testHandsOverToThePreampWithoutADip() throws {
+        let c = try chain { $0.limiter = false }
+        let loud = [Float](repeating: 1.5, count: 9600)     // shows the gain itself
+        _ = c.run(loud, loud)
+        let held = Double(c.levels.trim)
+        XCTAssertLessThan(held, 0.7)
+        c.controls.preamp = held
+        c.controls.adaptiveCeiling = 0
+        c.controls.trim = 1
+        c.controls.trimResets += 1
+        let quiet = [Float](repeating: 0.1, count: 9600)
+        let y = c.run(quiet, quiet).l.dropFirst().map(Double.init)
+        XCTAssertGreaterThan(Metrics.dB(y.min()! / (0.1 * held)), -0.01)
+        XCTAssertLessThan(Metrics.dB(y.max()! / 0.1), 0.01)
+    }
+
     func testIgnoredWhileOffOrBypassed() throws {
         let x = tone(1.5)
         for c in [try chain { $0.adaptiveCeiling = 0 }, try chain { $0.bypassed = true }] {
@@ -208,6 +225,18 @@ final class OutputProtectionTests: XCTestCase {
             XCTAssertEqual(y.r, r)
             XCTAssertEqual(c.levels.clipped, 0)
             XCTAssertEqual(c.levels.limiterGain, 1)
+        }
+    }
+
+    /// The default filter design must not touch a flat curve either.
+    func testFlatReferenceDesignIsBitExactAtEveryRate() throws {
+        let x = Signals.noise(amplitude: 1, count: 20000)
+        for rate in [44100.0, 88200, 96000, 176400, 192000, 384000] {
+            let c = try chain {
+                $0.limiter = false; $0.sampleRate = rate
+                $0.bands = EQPreset.flat.bands; $0.referenceRate = EQPreset.flat.referenceRate
+            }
+            XCTAssertEqual(c.run(x, x).l, x, "\(rate) Hz")
         }
     }
 
@@ -276,19 +305,67 @@ final class HeadroomSettingsTests: XCTestCase {
         XCTAssertEqual(mode("something new", true), .auto)
     }
 
-    @MainActor
-    func testDefaultsProtect() {
-        // The test runner has its own settings, but an earlier run may have
-        // left some there.
-        for key in ["outputProtection", "truePeakCeiling", "referenceRate", "headroomMode", "headroomMargin", "autoPreamp"] {
+    /// The test runner has its own settings, but an earlier run may have
+    /// left some there.
+    private func clearSettings() {
+        for key in ["bands", "bandsB", "outputProtection", "truePeakCeiling", "referenceRate",
+                    "headroomMode", "headroomMargin", "autoPreamp"] {
             UserDefaults.standard.removeObject(forKey: "paraeq." + key)
         }
+    }
+
+    @MainActor
+    func testDefaults() {
+        clearSettings()
         let engine = AudioEngine()
         XCTAssertEqual(engine.headroomMode, .auto)
         XCTAssertEqual(engine.headroomMargin, 0)
-        XCTAssertEqual(engine.outputProtection, .limiter)
+        XCTAssertEqual(engine.outputProtection, .truePeak)
         XCTAssertEqual(engine.truePeakCeilingDB, -1)
+        XCTAssertEqual(engine.referenceRate, 48000)
+        XCTAssertEqual(engine.referenceRate, EQPreset.flat.referenceRate, "a new install isn't an edited preset")
+    }
+
+    /// 2.3 saved bands, but neither protection nor filter design. New defaults
+    /// must not change how that setup sounds.
+    @MainActor
+    func testUpgradeFrom23KeepsLimiterAndNativeFilters() throws {
+        clearSettings()
+        defer { clearSettings() }
+        let store = UserDefaults.standard
+        store.set(true, forKey: "paraeq.autoPreamp")
+        store.set(try JSONEncoder().encode(Profiles.headphone), forKey: "paraeq.bands")
+        var engine = AudioEngine()
+        XCTAssertEqual(engine.bands, Profiles.headphone)
+        XCTAssertEqual(engine.headroomMode, .auto)
+        XCTAssertEqual(engine.outputProtection, .limiter)
         XCTAssertNil(engine.referenceRate)
+
+        // A flat curve is the same in either design.
+        store.set(try JSONEncoder().encode(EQPreset.flat.bands), forKey: "paraeq.bands")
+        engine = AudioEngine()
+        XCTAssertEqual(engine.outputProtection, .limiter)
+        XCTAssertEqual(engine.referenceRate, 48000)
+    }
+
+    @MainActor
+    func testSavedChoicesBeatTheDefaults() throws {
+        clearSettings()
+        defer { clearSettings() }
+        let store = UserDefaults.standard
+        store.set(try JSONEncoder().encode(EQPreset.flat.bands), forKey: "paraeq.bands")
+        store.set(0.0, forKey: "paraeq.referenceRate")      // native
+        for protection in OutputProtection.allCases {
+            store.set(protection.rawValue, forKey: "paraeq.outputProtection")
+            let engine = AudioEngine()
+            XCTAssertEqual(engine.outputProtection, protection)
+            XCTAssertNil(engine.referenceRate)
+        }
+        store.set("something new", forKey: "paraeq.outputProtection")
+        store.set(48000.0, forKey: "paraeq.referenceRate")
+        let engine = AudioEngine()
+        XCTAssertEqual(engine.outputProtection, .limiter)
+        XCTAssertEqual(engine.referenceRate, 48000)
     }
 
     @MainActor
@@ -316,6 +393,46 @@ final class HeadroomSettingsTests: XCTestCase {
         XCTAssertNil(engine.preampShortfallDB)
     }
 
+    /// The calculated preamp also depends on settings that undo leaves alone.
+    @MainActor
+    func testUndoAndRedoInAutoAfterAMarginChange() {
+        clearSettings()
+        defer { clearSettings() }
+        let engine = AudioEngine()
+        let flat = engine.bands
+        engine.bands[0].gain = 6
+        engine.applyAllBands()
+        let edited = engine.bands
+        engine.setHeadroomMargin(2)
+        engine.undoEdit()
+        XCTAssertEqual(engine.bands, flat)
+        XCTAssertFalse(engine.canUndo)
+        XCTAssertTrue(engine.canRedo)
+        engine.redoEdit()
+        XCTAssertEqual(engine.bands, edited)
+        XCTAssertLessThan(engine.preamp, -7.9)
+        XCTAssertFalse(engine.canRedo)
+    }
+
+    @MainActor
+    func testFlatCurveHasNoNegativeZeroPreamp() {
+        clearSettings()
+        defer { clearSettings() }
+        XCTAssertEqual(AudioEngine().preamp.sign, .plus)
+    }
+
+    @MainActor
+    func testVolumeZeroSurvivesARelaunch() {
+        let store = UserDefaults.standard, key = "paraeq.volume"
+        defer { store.removeObject(forKey: key) }
+        store.removeObject(forKey: key)
+        XCTAssertEqual(AudioEngine().volume, 1)
+        let engine = AudioEngine()
+        engine.setVolume(0)
+        engine.saveState()
+        XCTAssertEqual(AudioEngine().volume, 0)
+    }
+
     @MainActor
     func testPresetWithPreampSwitchesToManual() {
         let engine = AudioEngine()
@@ -327,5 +444,96 @@ final class HeadroomSettingsTests: XCTestCase {
         engine.undoEdit()
         XCTAssertEqual(engine.headroomMode, .auto)
         XCTAssertEqual(engine.preamp, before)
+    }
+}
+
+final class SelectedPresetTests: XCTestCase {
+    private let presets = [EQPreset.flat, EQPreset(id: "mine", name: "Mine", bands: Profiles.headphone)]
+
+    private func clearSettings() {
+        for key in ["bands", "bandsB", "referenceRate", "selectedPreset", "headroomMode", "autoPreamp"] {
+            UserDefaults.standard.removeObject(forKey: "paraeq." + key)
+        }
+    }
+    override func setUp() { clearSettings() }
+    override func tearDown() { clearSettings() }
+
+    @MainActor
+    private func relaunch() -> AudioEngine {
+        let engine = AudioEngine()
+        engine.restoreSelectedPreset(from: presets)
+        return engine
+    }
+
+    @MainActor
+    func testSurvivesARelaunch() {
+        var engine = relaunch()
+        XCTAssertEqual(engine.selectedPresetID, "flat")
+        engine.applyPreset(presets[1])
+        engine.bands[0].gain += 1       // edited, but still based on it
+        engine.applyAllBands()
+        engine.saveState()
+        engine = relaunch()
+        XCTAssertEqual(engine.selectedPresetID, "mine")
+        XCTAssertNotEqual(engine.bands, presets[1].bands)
+
+        engine.setLayout(.thirtyOne)
+        XCTAssertEqual(relaunch().selectedPresetID, "flat")
+        XCTAssertEqual(relaunch().bands.count, 31)
+    }
+
+    /// Saving names the curve; it must not replace either channel's.
+    @MainActor
+    func testSavingSelectsWithoutApplying() {
+        var engine = relaunch()
+        engine.setChannelMode(.midSide)
+        defer { engine.setChannelMode(.linked); engine.saveState() }
+        engine.bandsB[0].gain = 5
+        engine.markSaved(as: presets[1])
+        engine = relaunch()
+        XCTAssertEqual(engine.selectedPresetID, "mine")
+        XCTAssertEqual(engine.bands, EQPreset.flat.bands)
+        XCTAssertEqual(engine.bandsB[0].gain, 5)
+    }
+
+    @MainActor
+    func testWithoutASavedSelection() {
+        relaunch().applyPreset(presets[1])
+        UserDefaults.standard.removeObject(forKey: "paraeq.selectedPreset")
+        XCTAssertEqual(relaunch().selectedPresetID, "mine", "recognized by its curve")
+        UserDefaults.standard.set("deleted", forKey: "paraeq.selectedPreset")
+        XCTAssertEqual(relaunch().selectedPresetID, "flat")
+    }
+}
+
+final class PresetSavingTests: XCTestCase {
+    private let key = "paraeq.customPresets"
+    override func setUp() { UserDefaults.standard.removeObject(forKey: key) }
+    override func tearDown() { UserDefaults.standard.removeObject(forKey: key) }
+
+    func testSavingUnderACustomNameUpdatesThatPreset() {
+        let manager = PresetManager()
+        func save(_ name: String, _ bands: [EQBand], selected: String = "flat") -> EQPreset {
+            manager.save(name: name, bands: bands, preamp: nil, referenceRate: 48000, selectedID: selected)
+        }
+        let first = save("Mine", Profiles.flat), other = save("Other", Profiles.flat)
+        let updated = save("Mine", Profiles.headphone, selected: first.id)
+        XCTAssertEqual(updated.id, first.id, "pins refer to the ID")
+        XCTAssertEqual(manager.customPresets, [updated, other])
+        XCTAssertEqual(PresetManager().customPresets, [updated, other], "stored")
+
+        // Older versions could save the same name twice.
+        let twin = EQPreset(id: "twin", name: "Mine", bands: Profiles.flat)
+        manager.addImported(twin)
+        XCTAssertEqual(save("Mine", Profiles.fifteenBand, selected: "twin").id, "twin")
+        XCTAssertEqual(manager.customPresets[0], updated)
+    }
+
+    func testBuiltInPresetsAreNeverReplaced() {
+        let manager = PresetManager()
+        let saved = manager.save(name: EQPreset.flat.name, bands: Profiles.headphone, preamp: nil,
+                                 referenceRate: nil, selectedID: "flat")
+        XCTAssertNotEqual(saved.id, "flat")
+        XCTAssertEqual(manager.allPresets, EQPreset.builtIn + [saved])
     }
 }

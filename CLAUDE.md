@@ -6,7 +6,7 @@ CoreAudio/Accelerate engine — no external dependencies.
 ## Commands
 
 - Build app bundle: `bash build.sh` → `.build/ParaEQ.app` (signed; required for TCC)
-- Tests: `swift test` (256 DSP/parser/logic tests, no audio hardware needed)
+- Tests: `swift test` (276 DSP/parser/logic tests, no audio hardware needed)
 - Deploy: `ditto .build/ParaEQ.app /Applications/ParaEQ.app`, then relaunch.
   Quit via AppleScript (`tell application "ParaEQ" to quit`), never `killall` —
   SIGTERM persists "user stopped" so the relaunch won't auto-resume (gotcha 12)

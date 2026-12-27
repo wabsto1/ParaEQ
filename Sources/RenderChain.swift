@@ -30,12 +30,12 @@ struct GainRamp {
     private static func isValid(_ gain: Double) -> Bool { gain.isFinite && gain >= 0 }
 
     /// Invalid gains (NaN, infinite, negative) are ignored: the last good
-    /// one stays.
-    mutating func setTarget(_ value: Double) {
+    /// one stays. `frames` overrides the usual length for this change.
+    mutating func setTarget(_ value: Double, frames: Int? = nil) {
         guard value != target, Self.isValid(value) else { return }
         target = value
-        step = (value - current) / Double(length)
-        remaining = length
+        remaining = frames ?? length
+        step = (value - current) / Double(remaining)
     }
 
     var isSilent: Bool { remaining == 0 && target == 0 }
@@ -154,10 +154,13 @@ final class RenderChain {
     private let spectrum: SpectrumTap?
     private let tone: MultiTone
     private let stageL, stageR: UnsafeMutablePointer<Double>
+    /// What the tonal stages work on while they are bypassed.
+    private let unheardL, unheardR: UnsafeMutablePointer<Double>
     private let appRamps: UnsafeMutablePointer<GainRamp>
     private var gainL, gainR: GainRamp
     private let mailbox: Mailbox<Controls>
     private var controls: Controls
+    private let tapChannels: Int?
 
     /// A comparison as the render thread sees it: no reference counting, and
     /// the flag can be set without touching the object.
@@ -170,14 +173,18 @@ final class RenderChain {
     private let comparisons = Mailbox { ComparisonRequest() }
     /// Main thread: keeps comparisons alive until the render thread is done.
     private var owned: [Comparison] = []
+    /// Main thread: the one in the latest request.
+    private weak var requested: Comparison?
     // Render thread: the one playing, the one to follow, and the one that
     // ended during the last callback.
     private var comparison, nextComparison, endedComparison: ComparisonHandle?
 
     /// `controls` are the starting values; later ones arrive through `post`.
+    /// `taps` is the number of stereo taps at the end of the input; nil = all.
     init(tonal: TonalStages, protection: Protection, spectrum: SpectrumTap?, sampleRate rate: Double,
-         controls: Controls) {
+         controls: Controls, taps: Int? = nil) {
         self.tonal = tonal
+        tapChannels = taps.map { 2 * $0 }
         self.protection = protection
         self.spectrum = spectrum
         self.controls = controls
@@ -193,12 +200,18 @@ final class RenderChain {
         stageL.initialize(repeating: 0, count: Self.maxFrames)
         stageR = .allocate(capacity: Self.maxFrames)
         stageR.initialize(repeating: 0, count: Self.maxFrames)
+        unheardL = .allocate(capacity: Self.maxFrames)
+        unheardL.initialize(repeating: 0, count: Self.maxFrames)
+        unheardR = .allocate(capacity: Self.maxFrames)
+        unheardR.initialize(repeating: 0, count: Self.maxFrames)
     }
 
     deinit {
         appRamps.deallocate()
         stageL.deallocate()
         stageR.deallocate()
+        unheardL.deallocate()
+        unheardR.deallocate()
     }
 
     /// Main thread: use these controls from the next callback on.
@@ -211,9 +224,12 @@ final class RenderChain {
     func compare(_ new: Comparison?) {
         releaseFinishedComparisons()
         if let new { owned.append(new) }
-        comparisons.post {
+        let replaced = comparisons.post {
             $0.handle = new.map { .init(object: .passUnretained($0), finished: $0.finished) }
         }
+        // The render thread never saw that one, so it won't finish it.
+        if replaced, let requested { _ = catomics_exchange(requested.finished, 1) }
+        requested = new
     }
 
     /// Main thread: free comparisons that have faded out. Call now and then.
@@ -234,7 +250,8 @@ final class RenderChain {
         var done = 0, frames = Self.maxFrames
         while frames == Self.maxFrames {
             frames = InputStaging.stage(inABL: input, stageL: stageL, stageR: stageR,
-                                        appGains: appRamps, from: done, maxFrames: Self.maxFrames)
+                                        appGains: appRamps, tapChannels: tapChannels,
+                                        from: done, maxFrames: Self.maxFrames)
             if frames == 0 { break }
             process(frames, &levels)
             write(frames, to: output, at: done, &levels)
@@ -260,9 +277,16 @@ final class RenderChain {
                 comparison = nextComparison
                 nextComparison = nil
             }
+        } else if controls.bypassed {
+            // The stages keep running unheard. If they stood still, leaving
+            // bypass would play the audio left in their memory.
+            unheardL.update(from: stageL, count: frames)
+            unheardR.update(from: stageR, count: frames)
+            var settings = controls.tonal
+            settings.adaptiveCeiling = 0
+            tonal.process(l: unheardL, r: unheardR, frames: frames, settings: settings)
         } else {
-            tonal.process(l: stageL, r: stageR, frames: frames, settings: controls.tonal,
-                          skipped: controls.bypassed)
+            tonal.process(l: stageL, r: stageR, frames: frames, settings: controls.tonal)
         }
 
         gainL.setTarget(controls.gainL)

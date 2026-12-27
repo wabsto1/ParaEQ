@@ -12,7 +12,7 @@ System audio (all apps except ParaEQ)
                                            Float64 from here to step 5)
          → pre-EQ spectrum ring write     (mono mix, lock-free)
          → × preamp
-         [bypass? skip the preamp and step 2]
+         [bypass? preamp and step 2 run unheard]
       2. [Mid/Side encode]
          vDSP_biquadmD cascade chain      (per-channel coefficient sets)
          [Mid/Side decode]
@@ -68,9 +68,11 @@ protection is about what happens to peaks that are too high anyway.
   crossfeed. Over the ceiling (limiter ceiling less margin) it steps down in
   0.5 dB steps, ramped over 100 ms, and holds. It never recovers by itself, as
   that would pump; a preset change or the user resets it. It survives engine
-  restarts through `heldTrim`. The protection covers the peaks during the ramp.
-- **Bypass** (A/B) skips the preamp, every tonal stage and the trim. Volume,
-  balance and protection stay. It is not loudness-matched, and with an FIR stage
+  restarts through `heldTrim`. A reset takes 20 ms like the preamp, which may be
+  taking over the held gain. The protection covers the peaks during the ramp.
+- **Bypass** (A/B) leaves out the preamp, every tonal stage and the trim. Volume,
+  balance and protection stay. The stages keep running on a copy nobody hears, or
+  their memory would play old audio afterwards. It is not loudness-matched, and with an FIR stage
   the bypassed sound comes 512 samples earlier. The comparison below solves both.
 - **Transparent mode** is protection off. With flat bands, no FIR or crossfeed,
   preamp 0, full volume and centred balance, output samples equal input samples
@@ -78,8 +80,8 @@ protection is about what happens to peaks that are too high anyway.
   statement about `RenderChain` only: Core Audio still converts formats and rates
   around it. The clamp in step 5 is a last resort, not a limiter.
 
-The default limiter works on samples. Peaks between samples can still exceed full
-scale. **True peak** protection (`TruePeakLimiter`, optional) limits those too:
+The plain limiter works on samples. Peaks between samples can still exceed full
+scale. **True peak** protection (`TruePeakLimiter`, the default) limits those too:
 
 - `TruePeakEstimator` interpolates 4× with a 96-tap Kaiser-windowed sinc and puts
   a parabola through each crest. For sines it is within 0.035 dB up to 0.49 × the
@@ -94,7 +96,7 @@ scale. **True peak** protection (`TruePeakLimiter`, optional) limits those too:
   for signals below 0.44 × the sample rate. Full-band white noise, impulses and
   square waves have energy right at Nyquist, where the answer depends on the
   reconstruction filter: there the sharper reference reads up to 0.34 dB over.
-- Latency equals the default limiter's from 44.1 kHz up. It costs about 28 µs more
+- Latency equals the plain limiter's from 44.1 kHz up. It costs about 28 µs more
   per 512-frame callback.
 - `Levels.truePeakIn/truePeakOut` are measured in this mode only.
 
@@ -150,6 +152,17 @@ same `FilterDesign`. Presets carry `reference: {version, sampleRate}`; one that 
 missing means native, and one this version doesn't know plays natively and is
 logged. Only 48 kHz is offered.
 
+### Defaults and upgrades
+
+New installs get auto headroom, true-peak protection and the 48 kHz design. Built-in
+presets carry that reference, and `AutoEQParser` assumes it for files that don't say.
+Native exports therefore say `native`, or they would come back changed.
+
+`paraeq.bands` without `paraeq.outputProtection` or `paraeq.referenceRate` means
+settings from 2.3: those keep the limiter, and native filters unless the curve is
+the flat preset, which is the same in both designs. Custom presets without
+`reference` always play natively.
+
 ### Rolling back to 2.3
 
 `paraeq.autoPreamp` and `paraeq.preamp` are still written, so an older version
@@ -203,8 +216,8 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/Comparison.swift` | A/B comparison: alignment, crossfades, loudness matching (`LoudnessMatcher`, `KWeighting`) |
 | `Sources/Mailbox.swift` | Lock-free latest-value handoff from the main thread to the IO thread |
 | `CAtomics/` | The two C atomics `Mailbox` needs (Swift's own need macOS 15) |
-| `Sources/Limiter.swift` | Default lookahead limiter (sliding-window minimum + exponential release) |
-| `Sources/TruePeak.swift` | True-peak estimator and the optional true-peak limiter |
+| `Sources/Limiter.swift` | Sample-peak lookahead limiter (sliding-window minimum + exponential release) |
+| `Sources/TruePeak.swift` | True-peak estimator and the true-peak limiter (default) |
 | `Sources/Convolution.swift` | Min-phase FIR design (cepstral) + streaming partitioned convolver |
 | `Sources/Crossfeed.swift` | Channel modes, crossfeed processor |
 | `Sources/IRLoader.swift` | IR file decoding, and gain-preserving conversion to the engine rate |
@@ -250,7 +263,10 @@ These cost real debugging time; do not regress them.
    dispatch queue (nil silently registers nothing).
 6. **Aggregate shape.** The real output device must be the aggregate's main
    sub-device with the tap in `kAudioAggregateDeviceTapListKey`; a tap-only
-   aggregate silently produces zeros. Never touch `CATapDescription.isExclusive`
+   aggregate silently produces zeros. If the output device has inputs of its own,
+   their streams come before the taps (seen on macOS 27.3 with a microphone as a
+   second sub-device; `kAudioSubDeviceInputChannelsKey: 0` does not remove them),
+   so `InputStaging` counts the taps from the end. Never touch `CATapDescription.isExclusive`
    after init (it inverts include/exclude semantics).
 7. **Realtime hygiene.** No allocation on the IO thread: preallocated staging
    buffers, element-wise writes into convolver history (array assignment would
