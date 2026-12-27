@@ -21,6 +21,14 @@
   switched almost completely within one sample, which put a kink in the
   waveform on bass edits. Volume, balance, preamp and per-app gain changes
   glide over the same 20 ms.
+- Impulse responses recorded at another rate than the device's keep their
+  treble and level. Conversion used to lose about 7 dB at 20 kHz (44.1 kHz IR
+  at 48 kHz), and up to 4 dB overall for responses that start abruptly.
+- Long impulse responses are no longer cut shorter at high sample rates without
+  notice. Up to 3 seconds are used at every rate, and ParaEQ says so if it has
+  to cut a longer one.
+- Very large audio buffers (over 4096 frames) are processed completely instead
+  of being cut off.
 - A single invalid (NaN or infinite) sample from an app no longer silences
   the EQ until restart.
 
@@ -29,6 +37,9 @@
   precision. Low bands at high sample rates were off by up to 0.3 dB for a
   typical headphone profile at 192 kHz, and by several dB for very narrow
   bass bands; they now match the response graph.
+- Convolution, crossfeed and the limiter work in double precision too, so
+  32-bit audio is left only at the input and the output.
+- Impulse response files with invalid samples are refused.
 
 ## 2.3.0 — 2026-07-09
 

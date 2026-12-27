@@ -17,7 +17,7 @@ Built with SwiftUI and pure CoreAudio/Accelerate — no external dependencies.
 - **15 filter types**: Peak, Low/High Shelf, Low/High Pass (variable Q), Band Pass, Notch, and Butterworth 6/24 dB-oct + Linkwitz-Riley 12/24 dB-oct crossovers (expanded into biquad cascades)
 - **Per-channel EQ**: stereo-linked, independent Left/Right, or **Mid/Side** processing
 - **GraphicEQ mode**: variable-node curves rendered as 16384-tap minimum-phase FIR filters (cepstral method — no pre-ringing; the FIR stage adds ~11 ms, see FAQ)
-- **Convolution**: load impulse-response files (wav/aiff/…, auto-resampled) through a partitioned FFT convolver
+- **Convolution**: load impulse-response files (wav/aiff/…, up to 3 s, auto-resampled) through a partitioned FFT convolver
 - **Headphone crossfeed** (Chu Moy / Jan Meier style)
 - **Stereo balance** (slider or typed — `0`/`C`, `L20`, `R15`), master volume, auto- or manual **preamp** (anti-clipping)
 - **App Mixer**: per-application volume (−60…+6 dB) and mute, in a collapsible panel section — adjust one app without touching the rest

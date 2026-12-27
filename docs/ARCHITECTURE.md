@@ -9,7 +9,7 @@ System audio (all apps except ParaEQ)
                                            tap in the tap list, drift compensation)
   → single IOProc on a dedicated queue:
       1. stage tap input as planar L/R    (interleaved or planar handled;
-                                           Float64 from here to step 3)
+                                           Float64 from here to step 5)
          → pre-EQ spectrum ring write     (mono mix, lock-free)
          → × preamp
       2. [bypass? skip 2–4]
@@ -25,12 +25,13 @@ System audio (all apps except ParaEQ)
           per-ear measurement]
       4. lookahead limiter                (5 ms, linked stereo)
          → post-EQ spectrum ring write
-      5. copy to device output buffers, track peaks
+      5. write Float32 device buffers, track peaks
 ```
 
-Steps 1–4 are `RenderChain`, which the offline tests run too; the IOProc only
-adds the output copy and peaks. The FIR and crossfeed stages still work in
-Float32, so audio is converted around them while one is active.
+All of this is `RenderChain`, which the offline tests run too; the IOProc only
+passes the peaks on. Callbacks longer than 4096 frames are processed in slices.
+Float32 exists only in the device buffers: the engine checks the aggregate's
+stream formats and refuses to start if one is anything else.
 
 Settings reach the IO thread through a lock-free `Mailbox`: the main thread
 posts a complete set (`RenderChain.Controls`, or the EQ's coefficients) and the
@@ -219,6 +220,12 @@ These cost real debugging time; do not regress them.
     `SetCoefficientsDoubleD` also clears the filter memory, which clicks.
     `BiquadEQ` therefore steps the coefficients itself, every 32 frames.
     Measured on macOS 27.3.
+18. **`AVAudioConverter` is for audio, not for filters.** Its default quality
+    lost 6.9 dB at 20 kHz converting an IR from 44.1 to 48 kHz. At any quality
+    it drops the ripple before the first sample, which cost an IR starting at
+    sample 0 up to 4 dB. `IRLoader.resample` does the conversion instead.
+    `AVAudioFile` also rounds 32-bit integer files to Float32 when reading, and
+    everything when writing, even with a Float64 processing format.
 
 ## DSP notes
 
@@ -228,10 +235,15 @@ These cost real debugging time; do not regress them.
 - GraphicEQ FIR: target magnitude interpolated in log-frequency space on a
   16384-point grid → real cepstrum → fold → exp → minimum-phase impulse,
   half-Hann tail window. >95 % of the energy lands in the first 512 taps.
-- Convolver: uniform-partition overlap-save with packed real FFTs, 512-sample
-  internal blocks that absorb variable callback sizes (adds 512 samples of
-  latency, 10.7 ms at 48 kHz),
-  IRs up to 131072 taps, mono or stereo.
+- Convolver: partitioned overlap-save with packed real FFTs, mono or stereo.
+  512-sample blocks absorb variable callback sizes and add 512 samples of
+  latency (10.7 ms at 48 kHz). Taps after the first 16,384 use 8192-sample
+  blocks, whose work is spread over the small blocks in between.
+- IR conversion: the original file is kept and converted for each engine rate
+  with a Kaiser-windowed sinc, flat to 20 kHz. Responses are cut at 3 s at every
+  rate (reported in the UI), and endings below −140 dB are dropped. A response
+  that starts at full strength is delayed by up to 64 source samples (1.5 ms at
+  44.1 kHz) to keep the ripple before its first sample.
 - Limiter: linked-stereo sliding-window minimum over the lookahead window
   (monotonic deque, O(1) amortized per sample), instant attack by construction,
   exponential release, safety clamp at ±1.
@@ -265,7 +277,8 @@ These cost real debugging time; do not regress them.
 asymptotes, crossover slopes/-3 dB/-6 dB points), the vDSP chain end-to-end
 (sine gain, transparency, per-channel independence), limiter behavior (ceiling,
 transparency, crest-factor preservation, transient catching), FIR design
-accuracy, streaming convolution (identity, delay, multi-partition),
+accuracy, streaming convolution (identity, delay, long responses
+against a direct reference), IR conversion,
 Equalizer APO import/export round-trips, spectrum calibration (0 dBFS sine,
 floor, release), undo-history coalescing, Q↔octave round-trips,
 suggested-band/auto-range placement, balance text entry, the calibration
