@@ -20,12 +20,14 @@ System audio (all apps except ParaEQ)
                                            partitioned FFT convolver)
          crossfeed                        (low-passed opposite-channel bleed)
          [adaptive trim]                  (adaptive headroom mode only)
+         [A/B comparison]                 (only while comparing: renders the other
+                                           side, aligns, matches and crossfades)
       3. balance + volume
          [balance calibration: replace with multitone stimulus on one
           channel — after balance/volume so settings can't skew the
           per-ear measurement]
-      4. [lookahead limiter]              (5 ms, linked stereo; absent when
-                                           output protection is off)
+      4. [output protection]              (sample-peak or true-peak limiter, 5 ms,
+                                           linked stereo; absent when off)
          → post-EQ spectrum ring write
       5. write Float32 device buffers     (NaN → 0, clamp to ±1, count clamped
                                            samples), track levels
@@ -68,15 +70,58 @@ protection is about what happens to peaks that are too high anyway.
   that would pump; a preset change or the user resets it. It survives engine
   restarts through `heldTrim`. The protection covers the peaks during the ramp.
 - **Bypass** (A/B) skips the preamp, every tonal stage and the trim. Volume,
-  balance and protection stay, so the latency does not change either. It is not
-  loudness-matched.
+  balance and protection stay. It is not loudness-matched, and with an FIR stage
+  the bypassed sound comes 512 samples earlier. The comparison below solves both.
 - **Transparent mode** is protection off. With flat bands, no FIR or crossfeed,
   preamp 0, full volume and centred balance, output samples equal input samples
   with no delay (`testNeutralPathWithoutProtectionIsBitExact`). That is a
   statement about `RenderChain` only: Core Audio still converts formats and rates
   around it. The clamp in step 5 is a last resort, not a limiter.
 
-The limiter works on samples. Peaks between samples can still exceed full scale.
+The default limiter works on samples. Peaks between samples can still exceed full
+scale. **True peak** protection (`TruePeakLimiter`, optional) limits those too:
+
+- `TruePeakEstimator` interpolates 4× with a 96-tap Kaiser-windowed sinc and puts
+  a parabola through each crest. For sines it is within 0.035 dB up to 0.49 × the
+  sample rate. It is an estimate, not a BS.1770 meter; don't call it one.
+- The ceiling is −1 dBTP by default, adjustable from −6 to 0.
+- An abrupt gain change would create new peaks between samples. So the lowest gain
+  needed is held over a window, released exponentially, then smoothed by two moving
+  averages that together span the hold: the smoothed gain has arrived when the peak
+  does. The averages are integers, so gain is exactly 1 below the ceiling.
+- Overshoot: at most 0.03 dB on every test signal at 44.1–384 kHz against an
+  independent 16× reference (±64 samples), and 0.01 dB against a sharper one (±256)
+  for signals below 0.44 × the sample rate. Full-band white noise, impulses and
+  square waves have energy right at Nyquist, where the answer depends on the
+  reconstruction filter: there the sharper reference reads up to 0.34 dB over.
+- Latency equals the default limiter's from 44.1 kHz up. It costs about 28 µs more
+  per 512-frame callback.
+- `Levels.truePeakIn/truePeakOut` are measured in this mode only.
+
+### A/B comparison
+
+`Comparison` plays two sides in turn: the live tonal stages, a preset with its own
+`TonalStages`, or the untouched input. It sits before volume and protection, so both
+sides share those. Without one, `RenderChain` does no extra work.
+
+- **Alignment:** the side with less latency is delayed by the difference, so
+  switching between an FIR and a parametric curve doesn't jump in time.
+- **Starting and ending:** new stages run silently first, then crossfade in. When
+  ended, it fades back to the live stages. Replacing one queues the next until the
+  current one has faded out.
+- **Matching** (`LoudnessMatcher`): both sides are K-weighted and their energy is
+  averaged in 0.1 s steps, evenly for 20 s and then with that time constant. Near
+  silence is skipped. It counts as matched after 3 s of signal. It only ever turns the
+  louder side down, by at most 24 dB. This is a level match, not a LUFS measurement.
+- **Residual:** at most 0.05 dB K-weighted between three pairs of built-in and
+  headphone curves on two kinds of noise, from up to 3.7 dB unmatched. That says
+  the two are equally loud by this measure, not to every listener.
+- **Lifetime:** the main thread owns each `Comparison`. The render thread sees an
+  unmanaged handle and sets a flag once it has let go; the main thread then frees it.
+- **Cost:** about one extra set of tonal stages (15 bands: 36 instead of 18 µs per
+  callback) while it runs.
+- Nothing is saved except through **Keep**, which makes the side you hear the
+  current EQ as one undoable edit. Saved presets are never changed.
 
 ### Reference-rate filter design
 
@@ -109,7 +154,9 @@ logged. Only 48 kHz is offered.
 
 `paraeq.autoPreamp` and `paraeq.preamp` are still written, so an older version
 finds usable settings: adaptive becomes auto. It ignores the other new keys and a
-preset's `reference`, so protection is back on and filters are native.
+preset's `reference`, so protection is back on and filters are native. To go back
+only to the behaviour before true peak, choose Limiter; the ceiling
+(`paraeq.truePeakCeiling`) is then unused.
 
 ### App Mixer (exception taps)
 
@@ -152,9 +199,12 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/AudioEngine.swift` | Tap/aggregate/IOProc lifecycle, device-change handling, persistence |
 | `Sources/BiquadEQ.swift` | RBJ coefficients, crossover cascades, Float64 `vDSP_biquadmD` wrapper with gliding live edits |
 | `Sources/RenderChain.swift` | The whole per-callback DSP chain, its controls, and click-free gain ramps (`GainRamp`) |
+| `Sources/TonalStages.swift` | The stages that shape the sound (preamp to adaptive trim), one set per version being played |
+| `Sources/Comparison.swift` | A/B comparison: alignment, crossfades, loudness matching (`LoudnessMatcher`, `KWeighting`) |
 | `Sources/Mailbox.swift` | Lock-free latest-value handoff from the main thread to the IO thread |
 | `CAtomics/` | The two C atomics `Mailbox` needs (Swift's own need macOS 15) |
-| `Sources/Limiter.swift` | Lookahead limiter (sliding-window minimum + exponential release) |
+| `Sources/Limiter.swift` | Default lookahead limiter (sliding-window minimum + exponential release) |
+| `Sources/TruePeak.swift` | True-peak estimator and the optional true-peak limiter |
 | `Sources/Convolution.swift` | Min-phase FIR design (cepstral) + streaming partitioned convolver |
 | `Sources/Crossfeed.swift` | Channel modes, crossfeed processor |
 | `Sources/IRLoader.swift` | IR file decoding, and gain-preserving conversion to the engine rate |
@@ -175,7 +225,7 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/AppAudioDirectory.swift` | HAL process discovery — enumerates apps currently registering audio output, grouped by app |
 | `Sources/InputStaging.swift` | Sums global + per-exception tap buffers × gain slots into the DSP chain's stage buffers |
 | `Sources/AppMixerView.swift` | Collapsible per-app volume/mute panel section |
-| `Sources/EQView.swift`, `FrequencyResponseView.swift`, `AutoEQPickerView.swift`, `LevelMeterView.swift`, `HeadroomSettingsView.swift` | SwiftUI menu-bar UI |
+| `Sources/EQView.swift`, `FrequencyResponseView.swift`, `AutoEQPickerView.swift`, `LevelMeterView.swift`, `HeadroomSettingsView.swift`, `ComparisonView.swift` | SwiftUI menu-bar UI |
 | `Prototypes/TapProto/` | Minimal standalone tap validation prototype (kept as reference) |
 
 ## Hard-won platform gotchas
@@ -205,7 +255,10 @@ These cost real debugging time; do not regress them.
 7. **Realtime hygiene.** No allocation on the IO thread: preallocated staging
    buffers, element-wise writes into convolver history (array assignment would
    COW-allocate), and a `Mailbox` for everything the main thread changes.
-   `testRenderingNeverAllocates` checks this, in release builds only.
+   `testRenderingNeverAllocates` checks this, in release builds only. Swift can
+   also allocate type metadata the first time generic code runs: `for buf in` over
+   an `UnsafeMutableAudioBufferListPointer` did, in the first callback. Loop by
+   index. Such one-time allocations only show when the test runs alone.
 8. **Stalled aggregate after rapid create/destroy.** Quitting and relaunching
    within seconds (or many tap/aggregate cycles in one coreaudiod session —
    e.g. repeated dev deploys) can yield a start where everything reports
@@ -354,10 +407,12 @@ These cost real debugging time; do not regress them.
 
 ## Testing
 
-`swift test` — 170+ tests covering coefficient correctness (center gains, shelf
+`swift test` — 250+ tests covering coefficient correctness (center gains, shelf
 asymptotes, crossover slopes/-3 dB/-6 dB points), the vDSP chain end-to-end
 (sine gain, transparency, per-channel independence), limiter behavior (ceiling,
-transparency, crest-factor preservation, transient catching), FIR design
+transparency, crest-factor preservation, transient catching), the true-peak
+estimator and limiter against independent interpolation, the A/B comparison
+(alignment, crossfades, matching, silence), FIR design
 accuracy, streaming convolution (identity, delay, long responses
 against a direct reference), IR conversion,
 Equalizer APO import/export round-trips, spectrum calibration (0 dBFS sine,

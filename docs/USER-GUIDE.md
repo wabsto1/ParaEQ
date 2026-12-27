@@ -63,7 +63,8 @@ Top to bottom:
   running) toggles bypass: the preamp, EQ, FIR, and crossfeed are skipped so
   you can compare processed vs. unprocessed instantly. Volume, balance and
   output protection stay on. The two sides are not matched in loudness, and
-  the louder one tends to sound better.
+  the louder one tends to sound better. For a fair comparison, use the button
+  next to it: see [Comparing two sounds](#comparing-two-sounds).
 - **Pop-out** (window icon next to the title) — opens the same interface in
   a **resizable window** that stays open while you work in other apps; the
   graph grows with the window, which suits spectrum-watching. The panel and
@@ -194,7 +195,7 @@ While the ParaEQ window is open:
 | **↑ / ↓** | Selected band's gain ±0.5 dB (**⇧** for ±0.1 dB) |
 | **← / →** | Selected band's frequency down/up one semitone (**⇧** for fine steps) |
 | **⌘Z / ⇧⌘Z** | Undo / redo EQ edits (slider drags count as one edit) |
-| **⌘B** | Toggle A/B bypass (while running) |
+| **⌘B** | Toggle A/B bypass (while running), or switch sides during a comparison |
 
 System-wide (even when ParaEQ isn't focused): **⌘⌃1–9** apply the first nine
 presets in menu order.
@@ -223,6 +224,26 @@ presets in menu order.
 - **Hotkeys**: ⌘⌃1 through ⌘⌃9 apply the first nine presets (menu order),
   system-wide, even when ParaEQ isn't focused.
 
+## Comparing two sounds
+
+The button next to A/B opens the **Compare** window. Choose what to play as **A**
+and **B** (the current EQ, no EQ, or any preset), press **Start Comparing**, and
+switch with the buttons or **⌘B**.
+
+- **Match loudness** turns the louder side down, so you judge the sound and not
+  the volume. ParaEQ measures while music plays and needs about 3 seconds of it.
+  Until then the status says *Measuring*. It keeps refining the match afterwards.
+- **Extra level for B** adjusts the match by ear. No measurement agrees with
+  everyone's hearing.
+- Both sides stay in step, also when only one uses GraphicEQ or an impulse response.
+- Presets play with the FIR, crossfeed and channel mode you use now. "No EQ" skips
+  those too.
+- **Keep A** or **Keep B** ends the comparison and makes that side your current EQ.
+  You can undo it, and saved presets don't change. **Done**, or closing the window,
+  returns to the sound you had.
+
+ParaEQ uses more processing power while comparing, and goes back to normal afterwards.
+
 ## GraphicEQ and convolution
 
 - Importing an AutoEQ **GraphicEQ** profile activates a FIR filter stage shown
@@ -235,8 +256,8 @@ presets in menu order.
 
 ### Latency
 
-The lookahead limiter adds a fixed 5 ms to everything, unless you turn output
-protection off. GraphicEQ and IR
+The limiter adds a fixed 5 ms to everything, in either kind, unless you turn output
+protection off. The headroom settings show the current total. GraphicEQ and IR
 convolution both run through the FIR stage, which processes in 512-sample
 blocks — about 10.7 ms more at 48 kHz. Normal device buffering applies on
 top in every case. In total: roughly 5–10 ms for parametric EQ alone,
@@ -270,14 +291,20 @@ The gear beside the Pre value opens the **headroom settings**:
 - **Output protection** — what happens to peaks that are too high anyway:
   - **Limiter** (default) turns them down smoothly. Below its ceiling
     (−0.13 dBFS) it changes nothing. It adds 5 ms.
+  - **True Peak** also limits the peaks *between* samples, to a ceiling you choose
+    (−1 dBTP by default). It adds the same 5 ms and uses a little more processing
+    power. The settings show the highest true peak before and after it.
   - **Off** adds no latency, but peaks over full scale are cut off and distort.
     Use it with Auto and some margin. With a flat curve, full volume and centred
     balance, ParaEQ then passes the audio through unchanged. macOS may still
     convert it to your device's sample rate.
 - **Filter design** — see below.
 
-The limiter looks at samples. The analog signal between them can peak slightly
-higher, so leave some margin if your DAC distorts on loud music.
+**Limiter or True Peak?** Limiter looks at samples. The analog signal between them
+can peak higher, usually by a little. Try True Peak if your DAC distorts on loud
+music, or if the sound is encoded again on its way, as with Bluetooth. If you hear
+no problem, stay with Limiter: True Peak is slightly quieter on loud music. Its
+readings are estimates, not those of a certified loudness meter.
 
 ### Same curve at every sample rate
 

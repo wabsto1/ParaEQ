@@ -17,6 +17,16 @@
   and over 4 dB for a strong 16 kHz band. "Like at 48 kHz" keeps the 48 kHz curve
   at every rate, to within 0.01 dB for those profiles. Off by default, stored
   with presets, and written to exported files as a comment.
+- **True Peak output protection**, optional. The normal limiter only sees samples,
+  while the signal between them can peak higher: by 2.4 dB on a 12 kHz test tone
+  and over 5 dB on very loud noise. True Peak keeps those peaks under a ceiling
+  too (−1 dBTP, adjustable), with the same 5 ms of latency and a little more
+  processing. Its readings are estimates, not a certified measurement.
+- **Compare window** for two presets, or the current EQ and no EQ. Both sides are
+  aligned in time and matched in loudness, so the louder one has no advantage.
+  In tests with noise, differences of up to 3.7 dB came down to 0.05 dB or less.
+  ⌘B switches sides, and Keep makes the one you hear your current EQ.
+- The headroom settings show the added latency.
 - LIM and CLIP indicators beside the level meter, and a warning when a manual
   preamp is too high for the curve.
 
@@ -57,6 +67,8 @@
 - Meters and spectrum no longer keep running after the panel has been opened
   once and closed again. They now stop whenever no ParaEQ window can be seen
   (closed, minimized, hidden or fully covered) and resume when one appears.
+
+- The audio callback no longer allocates memory the first time it runs.
 
 ### Changed
 - The parametric EQ, preamp, balance, volume and app mixer now work in double

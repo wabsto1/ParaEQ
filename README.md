@@ -22,7 +22,7 @@ Built with SwiftUI and pure CoreAudio/Accelerate — no external dependencies.
 - **Stereo balance** (slider or typed — `0`/`C`, `L20`, `R15`), master volume, automatic, adaptive or manual **headroom** (anti-clipping)
 - **App Mixer**: per-application volume (−60…+6 dB) and mute, in a collapsible panel section — adjust one app without touching the rest
 - **Mic-based balance calibration**: a guided wizard plays a multitone test signal per channel while you hold each earcup to the Mac's microphone, detects it per-frequency (robust to fan/room noise), and applies the true L/R correction — catches worn cables, dirty plug contacts, and mismatched drivers
-- **Lookahead limiter** (5 ms lookahead, instant attack, smooth release) instead of a clipper, or no processing at all for zero added latency
+- **Lookahead limiter** (5 ms lookahead, instant attack, smooth release) instead of a clipper, optionally limiting peaks between samples too (**true peak**, adjustable ceiling), or no processing at all for zero added latency
 - **Same curve at every sample rate**: optional 48 kHz reference design for treble filters
 
 **Interface**
@@ -30,7 +30,7 @@ Built with SwiftUI and pure CoreAudio/Accelerate — no external dependencies.
 - Live frequency-response graph computed from the *exact* coefficients the audio path runs — **drag band dots** to edit frequency/gain directly; ±6/12/18/24 dB or auto-scaling gain range
 - **Undo/redo** (⌘Z/⇧⌘Z) for all EQ edits, with slider drags coalesced into single steps
 - **Keyboard editing**: Tab cycles band selection, arrow keys nudge gain/frequency (⇧ for fine steps), ⌘B toggles bypass
-- **A/B bypass** button for instant EQ on/off comparison
+- **A/B bypass** button for instant EQ on/off comparison, and a **Compare** window that plays two presets time-aligned and matched in loudness
 - Band width shown as **Q or bandwidth-in-octaves** (click the Q label to switch); **＋** adds a band centered in the largest gap of the current curve
 - Stereo peak meter; per-band expandable controls; edited-preset indicator
 - **Pop-out window**: the full UI in a resizable window (graph scales up) alongside the menu-bar panel
@@ -87,8 +87,8 @@ System audio → global process tap (.mutedWhenTapped, own PID excluded)
              → private aggregate device (real output device + tap)
              → single IOProc:
                  [Mid/Side encode] → vDSP biquad cascades (per-channel coefficients)
-                 → [minimum-phase FIR / convolution] → [crossfeed]
-                 → balance + volume → [calibration stimulus] → [lookahead limiter]
+                 → [minimum-phase FIR / convolution] → [crossfeed] → [A/B comparison]
+                 → balance + volume → [calibration stimulus] → [sample-peak or true-peak limiter]
                  → output buffers
 ```
 
@@ -97,7 +97,7 @@ Filter math is RBJ Audio-EQ-Cookbook biquads run in double precision through `vD
 ## Testing
 
 ```bash
-swift test   # 210+ DSP/parser/logic tests: coefficients, slopes, limiter, FIR design, convolver, round-trips, spectrum calibration, undo history, calibration signal/detection/statistics, App Mixer policy
+swift test   # 250+ DSP/parser/logic tests: coefficients, slopes, limiter, FIR design, convolver, round-trips, spectrum calibration, undo history, calibration signal/detection/statistics, App Mixer policy
 ```
 
 **[User Guide](docs/USER-GUIDE.md)** (installation, permissions, every feature) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -179,4 +179,4 @@ MIT
 
 ---
 
-ParaEQ is developed with heavy AI assistance (Claude); every DSP change is covered by unit tests (`swift test`, 130+) and verified live on hardware before merging.
+ParaEQ is developed with heavy AI assistance (Claude); every DSP change is covered by unit tests (`swift test`, 250+) and verified live on hardware before merging.
