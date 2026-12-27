@@ -531,14 +531,16 @@ struct EQView: View {
 
             // Save button
             Button {
-                newPresetName = ""
+                newPresetName = presetManager.customPresets.first { $0.id == selectedPresetID }?.name ?? ""
                 showingSavePopover = true
             } label: {
                 Image(systemName: "square.and.arrow.down")
             }
             .buttonStyle(.borderless)
-            .helpHint("Save the current curve as a preset")
+            .helpHint("Save the current curve as a new preset, or update one of yours by keeping its name")
             .popover(isPresented: $showingSavePopover) {
+                let name = newPresetName.trimmingCharacters(in: .whitespaces)
+                let updates = presetManager.customPreset(named: name, selectedID: selectedPresetID) != nil
                 VStack(spacing: 8) {
                     Text("Save Preset").font(.headline)
                     TextField("Name", text: $newPresetName)
@@ -546,17 +548,15 @@ struct EQView: View {
                         .frame(width: 180)
                     HStack {
                         Button("Cancel") { showingSavePopover = false }
-                        Button("Save") {
-                            let name = newPresetName.trimmingCharacters(in: .whitespaces)
-                            guard !name.isEmpty else { return }
+                        Button(updates ? "Update" : "Save") {
                             let preampVal: Float? = engine.headroomMode == .manual ? engine.preamp : nil
-                            presetManager.save(name: name, bands: engine.activeBands, preamp: preampVal,
-                                               referenceRate: engine.referenceRate)
-                            engine.markSaved(as: presetManager.customPresets.last!)
+                            engine.markSaved(as: presetManager.save(
+                                name: name, bands: engine.activeBands, preamp: preampVal,
+                                referenceRate: engine.referenceRate, selectedID: selectedPresetID))
                             showingSavePopover = false
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(name.isEmpty)
                     }
                 }
                 .padding()

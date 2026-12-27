@@ -505,3 +505,35 @@ final class SelectedPresetTests: XCTestCase {
         XCTAssertEqual(relaunch().selectedPresetID, "flat")
     }
 }
+
+final class PresetSavingTests: XCTestCase {
+    private let key = "paraeq.customPresets"
+    override func setUp() { UserDefaults.standard.removeObject(forKey: key) }
+    override func tearDown() { UserDefaults.standard.removeObject(forKey: key) }
+
+    func testSavingUnderACustomNameUpdatesThatPreset() {
+        let manager = PresetManager()
+        func save(_ name: String, _ bands: [EQBand], selected: String = "flat") -> EQPreset {
+            manager.save(name: name, bands: bands, preamp: nil, referenceRate: 48000, selectedID: selected)
+        }
+        let first = save("Mine", Profiles.flat), other = save("Other", Profiles.flat)
+        let updated = save("Mine", Profiles.headphone, selected: first.id)
+        XCTAssertEqual(updated.id, first.id, "pins refer to the ID")
+        XCTAssertEqual(manager.customPresets, [updated, other])
+        XCTAssertEqual(PresetManager().customPresets, [updated, other], "stored")
+
+        // Older versions could save the same name twice.
+        let twin = EQPreset(id: "twin", name: "Mine", bands: Profiles.flat)
+        manager.addImported(twin)
+        XCTAssertEqual(save("Mine", Profiles.fifteenBand, selected: "twin").id, "twin")
+        XCTAssertEqual(manager.customPresets[0], updated)
+    }
+
+    func testBuiltInPresetsAreNeverReplaced() {
+        let manager = PresetManager()
+        let saved = manager.save(name: EQPreset.flat.name, bands: Profiles.headphone, preamp: nil,
+                                 referenceRate: nil, selectedID: "flat")
+        XCTAssertNotEqual(saved.id, "flat")
+        XCTAssertEqual(manager.allPresets, EQPreset.builtIn + [saved])
+    }
+}

@@ -13,16 +13,32 @@ final class PresetManager {
         loadPresets()
     }
 
-    func save(name: String, bands: [EQBand], preamp: Float?, referenceRate: Double?) {
+    /// The custom preset that saving under this name updates. Of several with
+    /// the same name, the selected one.
+    func customPreset(named name: String, selectedID: String) -> EQPreset? {
+        let matches = customPresets.filter { $0.name == name }
+        return matches.first { $0.id == selectedID } ?? matches.first
+    }
+
+    /// Updates the custom preset of that name, or adds a new one. An updated
+    /// preset keeps its ID, and with it its place and pinned devices.
+    func save(name: String, bands: [EQBand], preamp: Float?, referenceRate: Double?,
+              selectedID: String) -> EQPreset {
+        let existing = customPreset(named: name, selectedID: selectedID)
         let preset = EQPreset(
-            id: UUID().uuidString,
+            id: existing?.id ?? UUID().uuidString,
             name: name,
             bands: bands,
             preamp: preamp,
             reference: referenceRate.map { ReferenceRateInfo(sampleRate: $0) }
         )
-        customPresets.append(preset)
+        if let i = customPresets.firstIndex(where: { $0.id == preset.id }) {
+            customPresets[i] = preset
+        } else {
+            customPresets.append(preset)
+        }
         persistPresets()
+        return preset
     }
 
     func delete(_ preset: EQPreset) {

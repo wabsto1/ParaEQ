@@ -31,6 +31,8 @@
   In tests with noise, differences of up to 3.7 dB came down to 0.05 dB or less.
   ⌘B switches sides, and Keep makes the one you hear your current EQ.
 - The headroom settings show the added latency.
+- Saving suggests the name of your current preset, and keeping it updates that
+  preset instead of adding a second one. Built-in presets are never replaced.
 - LIM and CLIP indicators beside the level meter, and a warning when a manual
   preamp is too high for the curve.
 

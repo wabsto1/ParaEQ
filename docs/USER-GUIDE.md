@@ -208,7 +208,9 @@ presets in menu order.
 - An **orange dot** appears when the current curve differs from the selected
   preset. Built-ins are never overwritten — Save your edited version under a
   new name.
-- **Save** (💾) stores the current curve under a name. **Delete** (🗑) removes
+- **Save** (💾) stores the current curve under a name. For one of your own presets
+  the name is filled in: keep it to update that preset, which also keeps its
+  pinned devices, or change it to save a new one. **Delete** (🗑) removes
   a custom preset.
 - **Import** (📄+) reads Equalizer APO / AutoEQ files — both `ParametricEQ.txt`
   (Preamp + Filter lines) and `GraphicEQ.txt` formats.
