@@ -66,7 +66,7 @@ final class MeterDisplayTests: XCTestCase {
             withObservationTracking {
                 _ = (engine.peakL, engine.peakR, engine.spectrumPre, engine.spectrumPost)
             } onChange: { changed.isSet = true }
-            engine.updateMeters(rawL: 0.5, rawR: 0.25)
+            engine.updateMeters(.init(peakL: 0.5, peakR: 0.25))
             return changed.isSet
         }
 
@@ -75,7 +75,7 @@ final class MeterDisplayTests: XCTestCase {
         engine.setHost(ObjectIdentifier(host), visible: true)
         XCTAssertEqual(engine.peakL, 0.5, "levels appear at once, not on the next tick")
         XCTAssertEqual(engine.peakR, 0.25)
-        engine.updateMeters(rawL: 0.75, rawR: 0.25)
+        engine.updateMeters(.init(peakL: 0.75, peakR: 0.25))
         XCTAssertEqual(engine.peakL, 0.75)
         XCTAssertTrue(tickNotifies(), "visible: every tick updates the display")
 

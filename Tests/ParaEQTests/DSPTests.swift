@@ -68,24 +68,16 @@ final class BiquadCoefficientTests: XCTestCase {
     }
 
     func testResponseCurveSumsBands() {
-        FrequencyResponse.sampleRate = fs
         let bands = [
             band(.parametric, freq: 100, gain: 6, q: 1.41),
             band(.parametric, freq: 100, gain: -2, q: 1.41),
         ]
-        let curve = FrequencyResponse.responseCurve(for: bands, pointCount: 200)
+        let curve = FrequencyResponse.responseCurve(for: bands, pointCount: 200, design: FilterDesign(sampleRate: fs))
         let freqs = FrequencyResponse.logFrequencies(count: 200)
         let idx = freqs.enumerated().min { abs($0.1 - 100) < abs($1.1 - 100) }!.0
         XCTAssertEqual(curve[idx], 4.0, accuracy: 0.1, "6 dB + (-2 dB) = 4 dB at 100 Hz")
     }
 
-    func testAutoPreampMatchesPeakBoost() {
-        FrequencyResponse.sampleRate = fs
-        let bands = [band(.parametric, freq: 1000, gain: 7.5, q: 1.41)]
-        XCTAssertEqual(FrequencyResponse.peakGainDB(for: bands), 7.5, accuracy: 0.1)
-        XCTAssertEqual(FrequencyResponse.peakGainDB(for: [band(.parametric, freq: 1000)]), 0,
-                       accuracy: 0.01, "flat EQ needs no preamp")
-    }
 }
 
 final class BiquadEQProcessingTests: XCTestCase {
@@ -384,10 +376,10 @@ final class CrossoverFilterTests: XCTestCase {
 
     func testSectionCountExpandsForCascades() {
         var bands = makeDefaultBands()          // 10 single-section bands
-        XCTAssertEqual(BiquadEQ.sectionCount(for: bands, sampleRate: fs), 10)
+        XCTAssertEqual(BiquadEQ.sectionCount(for: bands), 10)
         bands[0].filterType = .bwHighPass24     // 2 sections
         bands[9].filterType = .lrLowPass24      // 2 sections
-        XCTAssertEqual(BiquadEQ.sectionCount(for: bands, sampleRate: fs), 12)
+        XCTAssertEqual(BiquadEQ.sectionCount(for: bands), 12)
         // update() must refuse a mismatched chain (engine rebuild required)
         let eq = BiquadEQ(bands: makeDefaultBands(), sampleRate: fs)!
         XCTAssertFalse(eq.update(bands: bands))
@@ -493,7 +485,7 @@ final class PerChannelTests: XCTestCase {
                            filterType: .parametric, enabled: true)
         bandsR[2] = EQBand(frequency: 1000, gain: -6, q: 1.41,
                            filterType: .parametric, enabled: true)
-        let eq = try XCTUnwrap(BiquadEQ(bandsA: bandsL, bandsB: bandsR, sampleRate: fs))
+        let eq = try XCTUnwrap(BiquadEQ(bandsA: bandsL, bandsB: bandsR, design: .init(sampleRate: fs)))
 
         let frames = 48000
         let input = (0..<frames).map { sinf(2 * .pi * 1000 * Float($0) / Float(fs)) * 0.25 }
@@ -519,7 +511,7 @@ final class PerChannelTests: XCTestCase {
         // 5-band left vs 10-band right must both stay transparent when flat.
         let eq = try XCTUnwrap(BiquadEQ(bandsA: makeDefaultBands(.five),
                                         bandsB: makeDefaultBands(.ten),
-                                        sampleRate: fs))
+                                        design: .init(sampleRate: fs)))
         let frames = 4096
         var inp = (0..<frames).map { _ in Float.random(in: -0.5...0.5) }
         var outL = [Float](repeating: 0, count: frames)
@@ -675,7 +667,7 @@ final class ExportRoundTripTests: XCTestCase {
         bands[4] = EQBand(frequency: 9000, gain: -2, q: 0.71, filterType: .highShelf, enabled: true)
         bands[3].enabled = false   // disabled bands are omitted from export
         engine.bands = bands
-        engine.autoPreamp = false
+        engine.setHeadroomMode(.manual)
         engine.preamp = -4.5
 
         let text = engine.exportEqualizerAPOText()

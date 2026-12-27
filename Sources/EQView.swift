@@ -57,6 +57,7 @@ struct EQView: View {
                     set: { engine.activeBands = $0 }
                 ),
                 selectedBand: $selectedBand,
+                design: engine.design,
                 dbSpan: effectiveGraphSpan,
                 engine: engine,
                 flexibleHeight: inWindow
@@ -93,7 +94,10 @@ struct EQView: View {
             selectedBand = nil
         }
         .onChange(of: engine.activeBands, initial: true) { _, newBands in
-            peakAbsDB = FrequencyResponse.peakAbsGainDB(for: newBands)
+            peakAbsDB = FrequencyResponse.peakAbsGainDB(for: newBands, design: engine.design)
+        }
+        .onChange(of: engine.design) { _, newDesign in
+            peakAbsDB = FrequencyResponse.peakAbsGainDB(for: engine.activeBands, design: newDesign)
         }
         .onChange(of: engine.deviceListGeneration) { _, _ in
             outputDevices = AudioDeviceManager.outputDevices()
@@ -273,7 +277,7 @@ struct EQView: View {
                 }
                 .tint(engine.bypassed ? .orange : nil)
                 .buttonStyle(.bordered)
-                .helpHint("Toggle EQ bypass for A/B comparison")
+                .helpHint("A/B: skip the preamp, EQ, FIR and crossfeed. Volume, balance and output protection stay on, so levels can differ")
             }
             Button(engine.isRunning ? "Stop" : "Start") {
                 if engine.isRunning { engine.stop(rememberOff: true) } else { engine.start() }
@@ -377,14 +381,17 @@ struct EQView: View {
             }
             HStack {
                 Text("Pre").frame(width: 50, alignment: .leading)
-                Toggle("Auto", isOn: Binding(
-                    get: { engine.autoPreamp },
-                    set: { engine.setAutoPreamp($0) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.caption)
-                .helpHint("Auto-preamp lowers gain to exactly offset your largest EQ boost, preventing clipping")
-                if engine.autoPreamp {
+                Picker("", selection: Binding(
+                    get: { engine.headroomMode },
+                    set: { engine.setHeadroomMode($0) }
+                )) {
+                    ForEach(HeadroomMode.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .helpHint("Headroom for boosts. Auto: fixed preamp offsetting the largest boost. Adaptive: full level, lowered only when the music needs it. Manual: your own setting")
+                if engine.headroomMode != .manual {
                     Spacer()
                 } else {
                     Slider(value: Binding(
@@ -392,10 +399,33 @@ struct EQView: View {
                         set: { engine.setPreamp(Float($0)) }
                     ), in: -24...12, step: 0.5)
                 }
-                Text(String(format: "%+.1f dB", engine.preamp))
-                    .frame(width: 56, alignment: .trailing)
-                    .monospacedDigit()
-                    .font(.caption)
+                if let shortfall = engine.preampShortfallDB {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .helpHint(String(format: "Preamp is %.1f dB too high for this curve: loud music can ", shortfall)
+                            + (engine.outputProtection == .limiter ? "trigger the limiter" : "clip"))
+                }
+                Group {
+                    if engine.headroomMode == .adaptive {
+                        AdaptiveTrimView(engine: engine)
+                    } else {
+                        Text(String(format: "%+.1f dB", engine.preamp))
+                    }
+                }
+                .frame(width: 56, alignment: .trailing)
+                .monospacedDigit()
+                .font(.caption)
+                Button {
+                    showingHeadroom = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.borderless)
+                .helpHint("Headroom margin, output protection and filter design")
+                .popover(isPresented: $showingHeadroom) {
+                    HeadroomSettingsView(engine: engine)
+                }
             }
         }
         .padding(.horizontal)
@@ -424,6 +454,7 @@ struct EQView: View {
 
     @State private var selectedPresetID: String = "flat"
     @State private var showingSavePopover = false
+    @State private var showingHeadroom = false
     @State private var showingAutoEQPicker = false
     @State private var newPresetName = ""
 
@@ -431,7 +462,7 @@ struct EQView: View {
     private var presetEdited: Bool {
         guard let preset = presetManager.allPresets.first(where: { $0.id == selectedPresetID })
         else { return false }
-        return engine.bands != preset.bands
+        return engine.bands != preset.bands || engine.referenceRate != preset.referenceRate
     }
 
     private var isPinnedToCurrentDevice: Bool {
@@ -507,8 +538,9 @@ struct EQView: View {
                         Button("Save") {
                             let name = newPresetName.trimmingCharacters(in: .whitespaces)
                             guard !name.isEmpty else { return }
-                            let preampVal: Float? = engine.autoPreamp ? nil : engine.preamp
-                            presetManager.save(name: name, bands: engine.activeBands, preamp: preampVal)
+                            let preampVal: Float? = engine.headroomMode == .manual ? engine.preamp : nil
+                            presetManager.save(name: name, bands: engine.activeBands, preamp: preampVal,
+                                               referenceRate: engine.referenceRate)
                             selectedPresetID = presetManager.customPresets.last!.id
                             showingSavePopover = false
                         }
@@ -617,7 +649,8 @@ struct EQView: View {
             id: UUID().uuidString,
             name: name,
             bands: parsed.bands,
-            preamp: parsed.preamp
+            preamp: parsed.preamp,
+            reference: parsed.referenceRate.map { ReferenceRateInfo(sampleRate: $0) }
         )
         presetManager.addImported(preset)
         selectedPresetID = preset.id
@@ -749,9 +782,7 @@ struct EQView: View {
     private var footerSection: some View {
         HStack {
             Button("Reset") {
-                engine.bands = makeDefaultBands()
-                engine.bandsB = makeDefaultBands()
-                engine.applyAllBands()
+                engine.applyPreset(.flat)
                 selectedPresetID = "flat"
             }
             .helpHint("Reset all bands to a flat 10-band layout")

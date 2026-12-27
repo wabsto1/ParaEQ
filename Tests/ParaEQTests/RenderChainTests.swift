@@ -180,7 +180,7 @@ final class RenderChainTests: XCTestCase {
         let c = try chain {
             $0.bands = Profiles.headphone; $0.bandsB = Profiles.headphone; $0.midSide = true
             $0.crossfeed = .chuMoy; $0.impulseResponses = [Signals.ir(amplitude: 0.01, count: 30000)]
-            $0.spectrum = true
+            $0.spectrum = true; $0.adaptiveCeiling = 0.5
         }
         let x = Signals.noise(amplitude: 0.9, count: 512)
         let l = UnsafeMutablePointer<Float>.allocate(capacity: 512), r = UnsafeMutablePointer<Float>.allocate(capacity: 512)
@@ -188,10 +188,11 @@ final class RenderChainTests: XCTestCase {
         var total = 0
         for i in 0..<40 {
             if i % 10 == 5 {        // edits arrive from the main thread, uncounted
-                c.eq.update(bandsA: Profiles.headphone.reversed(), bandsB: Profiles.headphone)
+                c.eq.update(bandsA: Profiles.headphone.reversed(), bandsB: Profiles.headphone, referenceRate: 96000)
                 c.controls.volume = Double(i) / 40
                 c.controls.appGains[0] = 0.5
                 c.controls.measure = i > 20 ? 1 : 0
+                c.controls.trimResets += 1
             }
             total += try countAllocations {
                 c.render(inL: x, inR: x, toL: l, toR: r, frames: 512)

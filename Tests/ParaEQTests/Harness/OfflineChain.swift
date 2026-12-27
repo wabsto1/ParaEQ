@@ -1,3 +1,4 @@
+import Accelerate
 import CoreAudio
 import Foundation
 @testable import ParaEQ
@@ -20,11 +21,16 @@ final class OfflineChain {
         /// The engine always feeds the spectrum rings.
         var spectrum = false
         var sampleRate: Double = 48000
+        var referenceRate: Double?
+        /// 0 = adaptive headroom off.
+        var adaptiveCeiling = 0.0
     }
 
     let eq: BiquadEQ
     /// Change between blocks to act as the UI.
     var controls: RenderChain.Controls { didSet { chain.post(controls) } }
+    /// Everything rendered so far.
+    private(set) var levels = RenderChain.Levels()
     private let chain: RenderChain
     private let interleaved: UnsafeMutablePointer<Float>
     private let input, output: UnsafeMutableAudioBufferListPointer
@@ -33,10 +39,12 @@ final class OfflineChain {
 
     init?(_ config: Config) {
         guard let eq = BiquadEQ(bandsA: config.bands, bandsB: config.bandsB,
-                                sampleRate: config.sampleRate) else { return nil }
+                                design: .init(sampleRate: config.sampleRate,
+                                              referenceRate: config.referenceRate)) else { return nil }
         self.eq = eq
         controls = .init(preamp: pow(10, config.preampDB / 20), volume: config.volume,
-                         balance: config.balance, bypassed: config.bypassed)
+                         balance: config.balance, bypassed: config.bypassed,
+                         adaptiveCeiling: config.adaptiveCeiling)
         chain = RenderChain(
             eq: eq,
             limiter: config.limiter ? Limiter(sampleRate: config.sampleRate) : nil,
@@ -74,7 +82,7 @@ final class OfflineChain {
 
     /// The timed part of a callback: everything after input delivery.
     private func process() {
-        _ = chain.render(input: input, output: output)
+        levels.merge(chain.render(input: input, output: output))
     }
 
     /// Render a whole signal, cycling through `blocks` as callback sizes.
@@ -96,6 +104,28 @@ final class OfflineChain {
             } }
         } }
         return (oL, oR)
+    }
+
+    /// Highest gain of the chain at any frequency, from its impulse responses:
+    /// both inputs at full scale, in whatever phases add up worst.
+    static func worstGainDB(_ config: Config, logN: Int = 16) -> Double? {
+        var config = config
+        config.limiter = false
+        let n = 1 << logN, amplitude = 0.01
+        let hit = Signals.impulse(amplitude: Float(amplitude), count: n), silence = [Float](repeating: 0, count: n)
+        guard let setup = vDSP_DFT_zop_CreateSetupD(nil, vDSP_Length(n), .FORWARD),
+              let fromL = OfflineChain(config)?.run(hit, silence),
+              let fromR = OfflineChain(config)?.run(silence, hit) else { return nil }
+        defer { vDSP_DFT_DestroySetupD(setup) }
+        func spectrum(_ x: [Float]) -> [Double] {
+            let re = x.map(Double.init), im = [Double](repeating: 0, count: n)
+            var oRe = im, oIm = im
+            vDSP_DFT_ExecuteD(setup, re, im, &oRe, &oIm)
+            return (0...n / 2).map { hypot(oRe[$0], oIm[$0]) / amplitude }
+        }
+        let left = zip(spectrum(fromL.l), spectrum(fromR.l)).map(+)
+        let right = zip(spectrum(fromL.r), spectrum(fromR.r)).map(+)
+        return Metrics.dB(max(left.max()!, right.max()!))
     }
 
     /// Run one in-place stage by itself over a whole signal.

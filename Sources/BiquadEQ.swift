@@ -7,7 +7,7 @@ import Foundation
 // exact coefficients (via vDSP), and the response graph evaluates their
 // transfer function — so what you see is precisely what you hear.
 
-struct BiquadCoefficients {
+struct BiquadCoefficients: Equatable {
     // Normalized by a0
     var b0: Double, b1: Double, b2: Double, a1: Double, a2: Double
 
@@ -179,7 +179,10 @@ final class BiquadEQ {
     private let setup: vDSP_biquadm_SetupD
     private let sections: Int
     private let channels = 2
-    let sampleRate: Double
+    /// How bands become coefficients. The rate is fixed; the reference rate
+    /// can change with any update. Main thread only.
+    private(set) var design: FilterDesign
+    var sampleRate: Double { design.sampleRate }
 
     // Preallocated channel-pointer tables for vDSP_biquadm — building Swift
     // array literals in process() would malloc on the audio thread.
@@ -197,26 +200,25 @@ final class BiquadEQ {
     private var glideLeft = 0
 
     /// Total biquad sections a band set needs (crossover types expand to
-    /// multi-stage cascades).
-    static func sectionCount(for bands: [EQBand], sampleRate: Double) -> Int {
-        bands.reduce(0) { $0 + BiquadCoefficients.cascade(for: $1, sampleRate: sampleRate).count }
+    /// multi-stage cascades). The same for every rate and design.
+    static func sectionCount(for bands: [EQBand]) -> Int {
+        bands.reduce(0) { $0 + BiquadCoefficients.cascade(for: $1, sampleRate: 48000).count }
     }
 
     /// Sections required for a channel pair (each channel can carry its own
     /// band set; the shorter chain is padded with unity sections).
-    static func sectionCount(bandsA: [EQBand], bandsB: [EQBand]?, sampleRate: Double) -> Int {
-        max(sectionCount(for: bandsA, sampleRate: sampleRate),
-            sectionCount(for: bandsB ?? bandsA, sampleRate: sampleRate))
+    static func sectionCount(bandsA: [EQBand], bandsB: [EQBand]?) -> Int {
+        max(sectionCount(for: bandsA), sectionCount(for: bandsB ?? bandsA))
     }
 
     /// `bandsB == nil` → both channels run bandsA (linked stereo).
     /// Otherwise channel 0 runs bandsA and channel 1 runs bandsB
     /// (independent L/R, or M/S when the caller encodes around process()).
-    init?(bandsA: [EQBand], bandsB: [EQBand]? = nil, sampleRate: Double) {
-        self.sections = Self.sectionCount(bandsA: bandsA, bandsB: bandsB, sampleRate: sampleRate)
-        self.sampleRate = sampleRate
+    init?(bandsA: [EQBand], bandsB: [EQBand]? = nil, design: FilterDesign) {
+        self.sections = Self.sectionCount(bandsA: bandsA, bandsB: bandsB)
+        self.design = design
         let coeffs = Self.coefficientArray(bandsA: bandsA, bandsB: bandsB,
-                                           sections: sections, sampleRate: sampleRate)
+                                           sections: sections, design: design)
         guard let setup = vDSP_biquadm_CreateSetupD(
             coeffs, vDSP_Length(sections), vDSP_Length(channels)) else { return nil }
         self.setup = setup
@@ -239,11 +241,11 @@ final class BiquadEQ {
         current = copy()
         start = copy()
         target = copy()
-        glideFrames = max(1, Int(sampleRate * Self.glideSeconds))
+        glideFrames = max(1, Int(design.sampleRate * Self.glideSeconds))
     }
 
     convenience init?(bands: [EQBand], sampleRate: Double) {
-        self.init(bandsA: bands, bandsB: nil, sampleRate: sampleRate)
+        self.init(bandsA: bands, bandsB: nil, design: FilterDesign(sampleRate: sampleRate))
     }
 
     deinit {
@@ -259,20 +261,18 @@ final class BiquadEQ {
     /// Returns false when the section count no longer matches (band count or
     /// a crossover type changed) — the caller must rebuild the engine.
     @discardableResult
-    func update(bandsA: [EQBand], bandsB: [EQBand]? = nil) -> Bool {
-        guard Self.sectionCount(bandsA: bandsA, bandsB: bandsB,
-                                sampleRate: sampleRate) == sections else {
-            return false
-        }
+    func update(bandsA: [EQBand], bandsB: [EQBand]?, referenceRate: Double?) -> Bool {
+        guard Self.sectionCount(bandsA: bandsA, bandsB: bandsB) == sections else { return false }
+        design.referenceRate = referenceRate
         let coeffs = Self.coefficientArray(bandsA: bandsA, bandsB: bandsB,
-                                           sections: sections, sampleRate: sampleRate)
+                                           sections: sections, design: design)
         mailbox.post { $0.update(from: coeffs, count: coeffCount) }
         return true
     }
 
     @discardableResult
     func update(bands: [EQBand]) -> Bool {
-        update(bandsA: bands, bandsB: nil)
+        update(bandsA: bands, bandsB: nil, referenceRate: design.referenceRate)
     }
 
     /// Process planar stereo in place. Realtime-safe.
@@ -314,9 +314,9 @@ final class BiquadEQ {
     /// 5 doubles per section per channel: [b0 b1 b2 a1 a2]. Cascade stages
     /// become consecutive sections; shorter chains are padded with unity.
     private static func coefficientArray(bandsA: [EQBand], bandsB: [EQBand]?,
-                                         sections: Int, sampleRate: Double) -> [Double] {
+                                         sections: Int, design: FilterDesign) -> [Double] {
         func flat(_ bands: [EQBand]) -> [BiquadCoefficients] {
-            var list = bands.flatMap { BiquadCoefficients.cascade(for: $0, sampleRate: sampleRate) }
+            var list = design.sections(for: bands)
             while list.count < sections { list.append(.unity) }
             return list
         }

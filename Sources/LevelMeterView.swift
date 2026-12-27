@@ -6,9 +6,12 @@ struct LevelMeterView: View {
     var engine: AudioEngine
 
     var body: some View {
-        VStack(spacing: 2) {
-            meterBar(level: CGFloat(engine.peakL))
-            meterBar(level: CGFloat(engine.peakR))
+        HStack(spacing: 6) {
+            VStack(spacing: 2) {
+                meterBar(level: CGFloat(engine.peakL))
+                meterBar(level: CGFloat(engine.peakR))
+            }
+            GainStatusView(engine: engine)
         }
     }
 
@@ -34,5 +37,51 @@ struct LevelMeterView: View {
             startPoint: .leading,
             endPoint: .trailing
         )
+    }
+}
+
+/// Beside the meter: whether output protection is changing the sound.
+private struct GainStatusView: View {
+    var engine: AudioEngine
+
+    var body: some View {
+        let reading = engine.gainReading
+        Group {
+            if reading.isClipping {
+                Text("CLIP").foregroundStyle(.red)
+            } else if reading.limitingDB < 0 {
+                Text(String(format: "LIM %.1f", reading.limitingDB)).foregroundStyle(.orange)
+            } else {
+                Text("OK").foregroundStyle(.tertiary)
+            }
+        }
+        .font(.system(size: 9, weight: .medium))
+        .monospacedDigit()
+        .frame(width: 48, height: 10, alignment: .trailing)
+        .helpHint("LIM: the limiter is turning peaks down by this many dB. CLIP: peaks were cut off, lower the preamp or volume")
+    }
+}
+
+/// The adaptive trim in the preamp row.
+struct AdaptiveTrimView: View {
+    var engine: AudioEngine
+
+    var body: some View {
+        Text(String(format: "%+.1f dB", engine.gainReading.trimDB))
+    }
+}
+
+/// Level before output protection, in the headroom settings.
+struct PeakMarginView: View {
+    var engine: AudioEngine
+
+    var body: some View {
+        let peak = engine.gainReading.demandDB
+        if peak <= GainMeter.silenceDB {
+            Text("no signal")
+        } else {
+            Text(String(format: "%+.1f dBFS", peak))
+                .foregroundStyle(peak > 0 ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+        }
     }
 }

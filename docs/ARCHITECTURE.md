@@ -12,24 +12,28 @@ System audio (all apps except ParaEQ)
                                            Float64 from here to step 5)
          → pre-EQ spectrum ring write     (mono mix, lock-free)
          → × preamp
-      2. [bypass? skip 2–4]
-         [Mid/Side encode]
+         [bypass? skip the preamp and step 2]
+      2. [Mid/Side encode]
          vDSP_biquadmD cascade chain      (per-channel coefficient sets)
          [Mid/Side decode]
          FIR stage                        (GraphicEQ min-phase FIR or loaded IR,
                                            partitioned FFT convolver)
          crossfeed                        (low-passed opposite-channel bleed)
+         [adaptive trim]                  (adaptive headroom mode only)
       3. balance + volume
          [balance calibration: replace with multitone stimulus on one
           channel — after balance/volume so settings can't skew the
           per-ear measurement]
-      4. lookahead limiter                (5 ms, linked stereo)
+      4. [lookahead limiter]              (5 ms, linked stereo; absent when
+                                           output protection is off)
          → post-EQ spectrum ring write
-      5. write Float32 device buffers, track peaks
+      5. write Float32 device buffers     (NaN → 0, clamp to ±1, count clamped
+                                           samples), track levels
 ```
 
 All of this is `RenderChain`, which the offline tests run too; the IOProc only
-passes the peaks on. Callbacks longer than 4096 frames are processed in slices.
+passes the levels on (`RenderChain.Levels`). Callbacks longer than 4096 frames are
+processed in slices.
 Float32 exists only in the device buffers: the engine checks the aggregate's
 stream formats and refuses to start if one is anything else.
 
@@ -41,6 +45,71 @@ values over 20 ms, so edits don't click.
 Key point: the tap arrives as IOProc *input* on the same callback that writes the
 device *output* — there is no ring buffer, no second audio unit, and the system
 default device is never modified. A crash cannot leave the machine silent.
+
+### Headroom and protection
+
+These are separate choices. Headroom is about making room for the EQ's boosts;
+protection is about what happens to peaks that are too high anyway.
+
+- **Estimate** (`Headroom.peakGainDB`): the largest gain of the preamp-less tonal
+  stages at any frequency, with both inputs at full scale in whatever phases add
+  up worst and taking the louder output (the ∞-norm of the 2×2 transfer matrix).
+  It covers both band sets, M/S, FIR and crossfeed, from 0 Hz to Nyquist, with
+  extra points around every band. FIR peaks come from an FFT of at least 4× the
+  length, keeping the highest bin near each grid point. It agrees with the real
+  chain's impulse responses to 0.1 dB. It is a bound for sines, not for any
+  waveform: music can peak somewhat higher. Volume, balance and app gain are not
+  part of it.
+- **Auto** subtracts that estimate plus the margin before the EQ. **Manual** warns
+  if the estimate exceeds the preamp.
+- **Adaptive** (`AdaptiveTrim`) leaves the preamp at 0 and watches the peak after
+  crossfeed. Over the ceiling (limiter ceiling less margin) it steps down in
+  0.5 dB steps, ramped over 100 ms, and holds. It never recovers by itself, as
+  that would pump; a preset change or the user resets it. It survives engine
+  restarts through `heldTrim`. The protection covers the peaks during the ramp.
+- **Bypass** (A/B) skips the preamp, every tonal stage and the trim. Volume,
+  balance and protection stay, so the latency does not change either. It is not
+  loudness-matched.
+- **Transparent mode** is protection off. With flat bands, no FIR or crossfeed,
+  preamp 0, full volume and centred balance, output samples equal input samples
+  with no delay (`testNeutralPathWithoutProtectionIsBitExact`). That is a
+  statement about `RenderChain` only: Core Audio still converts formats and rates
+  around it. The clamp in step 5 is a last resort, not a limiter.
+
+The limiter works on samples. Peaks between samples can still exceed full scale.
+
+### Reference-rate filter design
+
+RBJ formulas squeeze the response near Nyquist, so the same band differs between
+rates. `FilterDesign` pairs the running rate with an optional reference rate. When
+they differ, `ReferenceFit` replaces each section by one biquad fitted
+(Levenberg–Marquardt on dB error, from the native design) to its response at the
+reference rate, 10 Hz to 20 kHz. Things to know before changing it:
+
+- One section stays one section, so cost and live gliding are unchanged.
+- It searches in the bilinear s-plane with positive pole parameters, which makes
+  every candidate stable, and non-negative numerators, which keeps it minimum
+  phase, so the phase follows too (within 1° up to 10 kHz).
+- Zeros that define the filter are pinned (0 Hz for high and band pass, the notch
+  frequency for band stop).
+- A fit that is unstable, worse than native, or boosts more than 3 dB over its
+  audible peak above the audible range is dropped for the native section. The
+  settings popover and log report such fallbacks.
+- Hard cases: band-pass skirts stay up to 6 dB off, 40 dB down. Strong cuts at
+  20 kHz fall back. An 8 kHz low pass is up to 1.2 dB off in its stop band.
+  See [baseline/phase-3.md](baseline/phase-3.md).
+- Fits are cached behind a lock. Main thread only, never the IO thread.
+
+The graph, headroom estimate and engine all take their coefficients from the
+same `FilterDesign`. Presets carry `reference: {version, sampleRate}`; one that is
+missing means native, and one this version doesn't know plays natively and is
+logged. Only 48 kHz is offered.
+
+### Rolling back to 2.3
+
+`paraeq.autoPreamp` and `paraeq.preamp` are still written, so an older version
+finds usable settings: adaptive becomes auto. It ignores the other new keys and a
+preset's `reference`, so protection is back on and filters are native.
 
 ### App Mixer (exception taps)
 
@@ -89,9 +158,11 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/Convolution.swift` | Min-phase FIR design (cepstral) + streaming partitioned convolver |
 | `Sources/Crossfeed.swift` | Channel modes, crossfeed processor |
 | `Sources/IRLoader.swift` | IR file decoding, and gain-preserving conversion to the engine rate |
-| `Sources/FrequencyResponse.swift` | Graph/auto-preamp math (same coefficients as audio) |
+| `Sources/FilterDesign.swift` | Which coefficients a band gets: native, or fitted to a reference rate (`ReferenceFit`) |
+| `Sources/Headroom.swift` | Headroom modes, output protection, whole-chain gain estimate, adaptive trim |
+| `Sources/FrequencyResponse.swift` | Graph math (same coefficients as audio) |
 | `Sources/Spectrum.swift` | Lock-free spectrum capture rings + Hann/FFT analysis (`SpectrumTap`) |
-| `Sources/MeterState.swift` | Which windows are visible (`VisibleHosts`) and the always-running peak decay (`PeakMeter`) |
+| `Sources/MeterState.swift` | Which windows are visible (`VisibleHosts`) and the always-running meters (`PeakMeter`, `GainMeter`) |
 | `Sources/EditHistory.swift` | Generic undo/redo stack with gesture coalescing |
 | `Sources/BandUtils.swift` | Q↔octave conversion, suggested-band placement, graph auto-range, balance text entry (`BalanceEntry`) |
 | `Sources/AutoEQParser.swift` | Equalizer APO Parametric/GraphicEQ import + export |
@@ -104,7 +175,7 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/AppAudioDirectory.swift` | HAL process discovery — enumerates apps currently registering audio output, grouped by app |
 | `Sources/InputStaging.swift` | Sums global + per-exception tap buffers × gain slots into the DSP chain's stage buffers |
 | `Sources/AppMixerView.swift` | Collapsible per-app volume/mute panel section |
-| `Sources/EQView.swift`, `FrequencyResponseView.swift`, `AutoEQPickerView.swift`, `LevelMeterView.swift` | SwiftUI menu-bar UI |
+| `Sources/EQView.swift`, `FrequencyResponseView.swift`, `AutoEQPickerView.swift`, `LevelMeterView.swift`, `HeadroomSettingsView.swift` | SwiftUI menu-bar UI |
 | `Prototypes/TapProto/` | Minimal standalone tap validation prototype (kept as reference) |
 
 ## Hard-won platform gotchas

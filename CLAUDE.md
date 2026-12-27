@@ -6,7 +6,7 @@ CoreAudio/Accelerate engine — no external dependencies.
 ## Commands
 
 - Build app bundle: `bash build.sh` → `.build/ParaEQ.app` (signed; required for TCC)
-- Tests: `swift test` (130 DSP/parser/logic tests, no audio hardware needed)
+- Tests: `swift test` (217 DSP/parser/logic tests, no audio hardware needed)
 - Deploy: `ditto .build/ParaEQ.app /Applications/ParaEQ.app`, then relaunch.
   Quit via AppleScript (`tell application "ParaEQ" to quit`), never `killall` —
   SIGTERM persists "user stopped" so the relaunch won't auto-resume (gotcha 12)
@@ -20,7 +20,7 @@ CoreAudio/Accelerate engine — no external dependencies.
 Core Audio process tap (`.mutedWhenTapped`, own PID excluded) → private
 aggregate device (real output = main sub-device) → single IOProc:
 stage → [M/S] → vDSP biquad cascades → FIR (GraphicEQ/IR) → crossfeed →
-balance/volume → lookahead limiter → output. See `docs/ARCHITECTURE.md`,
+[adaptive trim] → balance/volume → [lookahead limiter] → output. See `docs/ARCHITECTURE.md`,
 including the **Hard-won platform gotchas** section before touching
 listener/teardown/aggregate code.
 

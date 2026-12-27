@@ -66,7 +66,10 @@ final class Crossfeed {
     private let crossGain: Double
     private let directGain: Double
 
-    init(mode: CrossfeedMode, sampleRate: Double) {
+    /// The design, shared with the headroom estimate:
+    /// out = in × directGain + lowPass(other channel) × crossGain.
+    static func parameters(mode: CrossfeedMode, sampleRate: Double)
+        -> (lowPass: BiquadCoefficients, crossGain: Double, directGain: Double) {
         // (cutoff Hz, crossfeed level dB) per design
         let (fc, crossDB): (Float, Double) = switch mode {
         case .chuMoy:   (700, -9.5)
@@ -77,11 +80,17 @@ final class Crossfeed {
             for: EQBand(frequency: fc, gain: 0, q: 0.7071,
                         filterType: .lowPass, enabled: true),
             sampleRate: sampleRate)
-        lpLtoR.c = lp
-        lpRtoL.c = lp
-        crossGain = pow(10, crossDB / 20)
+        let crossGain = pow(10, crossDB / 20)
         // Keep summed energy roughly constant
-        directGain = 1.0 / (1.0 + crossGain * 0.5)
+        return (lp, crossGain, 1.0 / (1.0 + crossGain * 0.5))
+    }
+
+    init(mode: CrossfeedMode, sampleRate: Double) {
+        let p = Self.parameters(mode: mode, sampleRate: sampleRate)
+        lpLtoR.c = p.lowPass
+        lpRtoL.c = p.lowPass
+        crossGain = p.crossGain
+        directGain = p.directGain
     }
 
     /// Process planar stereo in place.
