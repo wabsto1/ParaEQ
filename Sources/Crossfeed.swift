@@ -43,11 +43,10 @@ enum CrossfeedMode: String, Codable, CaseIterable, Identifiable {
 
 struct StatefulBiquad {
     var c: BiquadCoefficients = .unity
-    private var x1: Float = 0, x2: Float = 0, y1: Float = 0, y2: Float = 0
+    private var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
 
-    mutating func process(_ x: Float) -> Float {
-        let y = Float(c.b0) * x + Float(c.b1) * x1 + Float(c.b2) * x2
-              - Float(c.a1) * y1 - Float(c.a2) * y2
+    mutating func process(_ x: Double) -> Double {
+        let y = c.b0 * x + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2
         x2 = x1; x1 = x
         y2 = y1; y1 = y
         return y
@@ -64,12 +63,12 @@ struct StatefulBiquad {
 final class Crossfeed {
     private var lpLtoR = StatefulBiquad()
     private var lpRtoL = StatefulBiquad()
-    private let crossGain: Float
-    private let directGain: Float
+    private let crossGain: Double
+    private let directGain: Double
 
     init(mode: CrossfeedMode, sampleRate: Double) {
         // (cutoff Hz, crossfeed level dB) per design
-        let (fc, crossDB): (Float, Float) = switch mode {
+        let (fc, crossDB): (Float, Double) = switch mode {
         case .chuMoy:   (700, -9.5)
         case .janMeier: (650, -9.5)
         case .off:      (700, -9.5) // unused
@@ -80,13 +79,13 @@ final class Crossfeed {
             sampleRate: sampleRate)
         lpLtoR.c = lp
         lpRtoL.c = lp
-        crossGain = powf(10, crossDB / 20)
+        crossGain = pow(10, crossDB / 20)
         // Keep summed energy roughly constant
         directGain = 1.0 / (1.0 + crossGain * 0.5)
     }
 
     /// Process planar stereo in place.
-    func process(l: UnsafeMutablePointer<Float>, r: UnsafeMutablePointer<Float>,
+    func process(l: UnsafeMutablePointer<Double>, r: UnsafeMutablePointer<Double>,
                  frames: Int) {
         for i in 0..<frames {
             let inL = l[i]

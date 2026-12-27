@@ -1,3 +1,4 @@
+import CoreAudio
 import XCTest
 @testable import ParaEQ
 
@@ -102,6 +103,48 @@ final class RenderChainTests: XCTestCase {
         XCTAssertEqual(values(1)[0], 0.5 - 0.5 / 20, accuracy: 1e-12)
     }
 
+    // MARK: Device buffers
+
+    /// 10,000 frames is more than the chain holds at once; the output has six
+    /// interleaved channels and runs past the end of the input.
+    func testLongCallbacksAndOtherOutputLayouts() throws {
+        let eq = try XCTUnwrap(BiquadEQ(bands: makeDefaultBands(), sampleRate: 48000))
+        let chain = RenderChain(eq: eq, limiter: nil, crossfeed: nil, convolver: nil, spectrum: nil,
+                                midSide: false, controls: .init())
+        let frames = 10000, l = Signals.noise(amplitude: 0.25, count: frames), r = Signals.noise(amplitude: 0.5, count: frames, seed: 7)
+        var planar = l + r
+        var out = [Float](repeating: 9, count: (frames + 10) * 6)
+        let input = AudioBufferList.allocate(maximumBuffers: 2), output = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { free(input.unsafeMutablePointer); free(output.unsafeMutablePointer) }
+        planar.withUnsafeMutableBufferPointer { p in out.withUnsafeMutableBufferPointer { o in
+            for ch in 0..<2 {
+                input[ch] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: p.baseAddress! + ch * frames)
+            }
+            output[0] = AudioBuffer(mNumberChannels: 6, mDataByteSize: UInt32(o.count * 4), mData: o.baseAddress)
+            let peaks = chain.render(input: input, output: output)
+            XCTAssertEqual(Double(peaks.peakL), Metrics.peak(l), accuracy: 1e-6)
+            XCTAssertEqual(Double(peaks.peakR), Metrics.peak(r), accuracy: 1e-6)
+        } }
+        for ch in 0..<6 {
+            let y = (0..<frames + 10).map { out[$0 * 6 + ch] }
+            XCTAssertLessThan(Metrics.residualDB(y, (ch % 2 == 0 ? l : r).map(Double.init)), -200, "channel \(ch)")
+            XCTAssertTrue(y[frames...].allSatisfy { $0 == 0 }, "silence past the input")
+        }
+    }
+
+    func testOnlyNativeFloat32IsSupported() {
+        func format(_ bits: UInt32, _ flags: AudioFormatFlags) -> AudioStreamBasicDescription {
+            .init(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: flags, mBytesPerPacket: bits / 4,
+                  mFramesPerPacket: 1, mBytesPerFrame: bits / 4, mChannelsPerFrame: 2, mBitsPerChannel: bits, mReserved: 0)
+        }
+        let float = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+        XCTAssertTrue(AudioDeviceManager.isFloat32(format(32, float)))
+        XCTAssertTrue(AudioDeviceManager.isFloat32(format(32, float | kAudioFormatFlagIsNonInterleaved)))
+        XCTAssertFalse(AudioDeviceManager.isFloat32(format(32, kAudioFormatFlagIsSignedInteger)))
+        XCTAssertFalse(AudioDeviceManager.isFloat32(format(64, float)))
+        XCTAssertFalse(AudioDeviceManager.isFloat32(format(32, float | kAudioFormatFlagIsBigEndian)))
+    }
+
     // MARK: Threads
 
     func testMailboxDeliversWholeValuesInOrder() {
@@ -136,7 +179,7 @@ final class RenderChainTests: XCTestCase {
                              "the counter must work")
         let c = try chain {
             $0.bands = Profiles.headphone; $0.bandsB = Profiles.headphone; $0.midSide = true
-            $0.crossfeed = .chuMoy; $0.impulseResponses = [Signals.noise(amplitude: 0.01, count: 3000)]
+            $0.crossfeed = .chuMoy; $0.impulseResponses = [Signals.ir(amplitude: 0.01, count: 30000)]
             $0.spectrum = true
         }
         let x = Signals.noise(amplitude: 0.9, count: 512)

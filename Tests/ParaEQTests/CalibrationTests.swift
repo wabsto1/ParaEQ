@@ -247,7 +247,7 @@ final class MultiToneTests: XCTestCase {
     func testDetectionRecoversGeneratorLevel() {
         let g = MultiTone(sampleRate: sr)
         var s = [Float](repeating: 0, count: Int(sr * 2))
-        for i in 0..<s.count { s[i] = g.next() * 0.1 }   // -20 dBFS RMS
+        for i in 0..<s.count { s[i] = Float(g.next()) * 0.1 }   // -20 dBFS RMS
         let db = BalanceCalibration.tonePowerDB(s, sampleRate: sr)
         XCTAssertEqual(db, -20, accuracy: 0.5, "detected \(db) dB")
     }
@@ -260,7 +260,7 @@ final class MultiToneTests: XCTestCase {
         var pink = PinkNoise(seed: 21)
         var s = [Float](repeating: 0, count: Int(sr * 3))
         for i in 0..<s.count {
-            s[i] = g.next() * 0.1 + pink.next() * 0.316
+            s[i] = Float(g.next()) * 0.1 + pink.next() * 0.316
         }
         let db = BalanceCalibration.tonePowerDB(s, sampleRate: sr)
         XCTAssertEqual(db, -20, accuracy: 0.5, "detected \(db) dB under noise")
@@ -276,7 +276,7 @@ final class MultiToneTests: XCTestCase {
         let g = MultiTone(sampleRate: sr)
         var pinkB = PinkNoise(seed: 34)
         var meas = [Float](repeating: 0, count: Int(sr * 3))
-        for i in 0..<meas.count { meas[i] = g.next() * 0.1 + pinkB.next() * 0.1 }
+        for i in 0..<meas.count { meas[i] = Float(g.next()) * 0.1 + pinkB.next() * 0.1 }
 
         let stats = BalanceCalibration.toneStats(meas, sampleRate: sr,
                                                  ambientDB: ambientDB)
@@ -292,7 +292,7 @@ final class MultiToneTests: XCTestCase {
             let g = MultiTone(sampleRate: sr)
             var pink = PinkNoise(seed: seed)
             var s = [Float](repeating: 0, count: Int(sr * 3))
-            for i in 0..<s.count { s[i] = g.next() * 0.1 * scale + pink.next() * 0.1 }
+            for i in 0..<s.count { s[i] = Float(g.next()) * 0.1 * scale + pink.next() * 0.1 }
             return s
         }
         let l = BalanceCalibration.toneStats(capture(scale: 1, seed: 51),
@@ -354,7 +354,7 @@ final class RobustToneTests: XCTestCase {
         let g = MultiTone(sampleRate: sr)
         let n = Int(sr * 3)
         var s = [Float](repeating: 0, count: n)
-        for i in 0..<n { s[i] = g.next() * 0.1 }
+        for i in 0..<n { s[i] = Float(g.next()) * 0.1 }
         var pink = PinkNoise(seed: 77)
         let burstStart = Int(sr * 1.0), burstEnd = Int(sr * 1.5)
         for i in burstStart..<burstEnd { s[i] += pink.next() * 0.5 }

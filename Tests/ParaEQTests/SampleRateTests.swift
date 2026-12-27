@@ -64,16 +64,16 @@ final class SampleRateTests: XCTestCase {
         h = h.map { $0 / sum }
         // A second channel at half level catches swapped/duplicated channels.
         return ImpulseResponse(
-            channels: (0..<channels).map { ch in h.map { Float($0 / Double(ch + 1)) } },
+            channels: (0..<channels).map { ch in h.map { $0 / Double(ch + 1) } },
             sampleRate: fs)
     }
 
-    private func responseDB(_ h: [Float], at freq: Double, sampleRate fs: Double) -> Double {
+    private func responseDB(_ h: [Double], at freq: Double, sampleRate fs: Double) -> Double {
         var re = 0.0, im = 0.0
         for (i, x) in h.enumerated() {
             let w = 2 * .pi * freq * Double(i) / fs
-            re += Double(x) * cos(w)
-            im -= Double(x) * sin(w)
+            re += x * cos(w)
+            im -= x * sin(w)
         }
         return 10 * log10(re * re + im * im)
     }
@@ -82,11 +82,11 @@ final class SampleRateTests: XCTestCase {
         for source in [44100.0, 96000] {
             let ir = pulseIR(sampleRate: source)
             for fs in rates {
-                let h = try IRLoader.taps(for: ir, targetSampleRate: fs)[0]
+                let h = IRLoader.taps(for: ir, targetSampleRate: fs).taps[0]
                 for freq in [0.0, 100, 500, 1000] {
                     XCTAssertEqual(responseDB(h, at: freq, sampleRate: fs),
                                    responseDB(ir.channels[0], at: freq, sampleRate: source),
-                                   accuracy: 0.05, "\(source) → \(fs) at \(freq) Hz")
+                                   accuracy: 0.0001, "\(source) → \(fs) at \(freq) Hz")
                 }
                 let peak = try XCTUnwrap(h.firstIndex(of: h.max()!))
                 XCTAssertEqual(Double(peak) / fs, 0.010, accuracy: 1.5 / min(fs, source),
@@ -95,38 +95,93 @@ final class SampleRateTests: XCTestCase {
         }
     }
 
-    func testIRAtEngineRateIsUntouched() throws {
-        let ir = pulseIR(sampleRate: 48000, channels: 2)
-        XCTAssertEqual(try IRLoader.taps(for: ir, targetSampleRate: 48000), ir.channels)
+    /// Conversion must keep the level and the whole treble, including for
+    /// responses that start at full strength on their first sample.
+    func testIRConversionIsFlatTo20kHz() {
+        for source in [44100.0, 48000, 96000] {
+            for fs in rates {
+                for delay in [0, Int(source / 100)] {
+                    var h = [Double](repeating: 0, count: 4000)
+                    h[delay] = 1
+                    let out = IRLoader.taps(for: .init(channels: [h], sampleRate: source), targetSampleRate: fs).taps[0]
+                    for freq in [20.0, 1000, 15000, 20000] {
+                        XCTAssertEqual(responseDB(out, at: freq, sampleRate: fs), 0, accuracy: 0.0001,
+                                       "\(source) → \(fs) at \(freq) Hz, delay \(delay)")
+                    }
+                    let peak = Double(out.indices.max { abs(out[$0]) < abs(out[$1]) }!) / fs
+                    let extra = peak - Double(delay) / source
+                    XCTAssertLessThan(abs(extra), delay == 0 ? 0.0016 : 1 / fs, "added delay")
+                }
+            }
+        }
+    }
+
+    func testIRAtEngineRateIsUntouched() {
+        let ir = ImpulseResponse(channels: [Signals.ir(amplitude: 0.1, count: 999), Signals.ir(amplitude: 0.1, count: 999, seed: 5)],
+                                 sampleRate: 48000)
+        XCTAssertEqual(IRLoader.taps(for: ir, targetSampleRate: 48000).taps, ir.channels)
+    }
+
+    /// The same part of a response is used at every rate, and only a loss
+    /// that matters is reported.
+    func testIRLengthLimitIsTheSameInSecondsAtEveryRate() {
+        func seconds(_ length: Double, tail: Double, at fs: Double) -> (length: Double, wasCut: Bool) {
+            var h = [Double](repeating: 0, count: Int(length * 8000))
+            h[0] = 1
+            h[h.count - 1] = tail
+            let (taps, wasCut) = IRLoader.taps(for: .init(channels: [h], sampleRate: 8000), targetSampleRate: fs)
+            return (Double(taps[0].count) / fs, wasCut)
+        }
+        for fs in rates + [384000] {
+            let (long, longCut) = seconds(4, tail: 0.01, at: fs)
+            XCTAssertEqual(long, IRLoader.maxSeconds, accuracy: 0.02)
+            XCTAssertTrue(longCut)
+            let (fits, fitsCut) = seconds(2.9, tail: 0.01, at: fs)
+            XCTAssertEqual(fits, 2.9, accuracy: 0.02)
+            XCTAssertFalse(fitsCut)
+            let (quiet, quietCut) = seconds(4, tail: 1e-9, at: fs)
+            XCTAssertLessThan(quiet, 0.02, "an inaudible ending is dropped to save work")
+            XCTAssertFalse(quietCut)
+        }
     }
 
     func testStereoIRKeepsChannelsSeparate() throws {
-        let h = try IRLoader.taps(for: pulseIR(sampleRate: 44100, channels: 2),
-                                  targetSampleRate: 96000)
+        let h = IRLoader.taps(for: pulseIR(sampleRate: 44100, channels: 2),
+                              targetSampleRate: 96000).taps
         XCTAssertEqual(h.count, 2)
         XCTAssertEqual(responseDB(h[0], at: 0, sampleRate: 96000)
                        - responseDB(h[1], at: 0, sampleRate: 96000), 6.02, accuracy: 0.01)
     }
 
     /// Decoding keeps the file's own rate, so later rate changes convert from
-    /// the original.
-    func testLoadPreservesSourceRate() throws {
+    /// the original, and all the precision the file has.
+    func testLoadPreservesSourceRateAndPrecision() throws {
         let ir = pulseIR(sampleRate: 44100)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("paraeq-ir-\(UUID().uuidString).caf")
-        defer { try? FileManager.default.removeItem(at: url) }
-        do {
-            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
-            let file = try AVAudioFile(forWriting: url, settings: format.settings)
-            let count = ir.channels[0].count
-            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format,
-                                                        frameCapacity: AVAudioFrameCount(count)))
-            buffer.frameLength = AVAudioFrameCount(count)
-            for i in 0..<count { buffer.floatChannelData![0][i] = ir.channels[0][i] }
-            try file.write(from: buffer)
-        }
-        let loaded = try IRLoader.load(url: url)
+        let loaded = try load(ir.channels[0], sampleRate: 44100)
         XCTAssertEqual(loaded.sampleRate, 44100)
         XCTAssertEqual(loaded.channels, ir.channels)
+    }
+
+    func testLoadRejectsInvalidSamples() {
+        XCTAssertThrowsError(try load([1, .nan, 0], sampleRate: 44100))
+    }
+
+    /// Round trip through a 64-bit float file, written byte for byte because
+    /// AVAudioFile rounds to Float32 when writing.
+    private func load(_ samples: [Double], sampleRate: Double) throws -> ImpulseResponse {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paraeq-ir-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var format = AudioStreamBasicDescription(
+            mSampleRate: sampleRate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+            mChannelsPerFrame: 1, mBitsPerChannel: 64, mReserved: 0)
+        var file: AudioFileID?
+        XCTAssertEqual(AudioFileCreateWithURL(url as CFURL, kAudioFileWAVEType, &format, .eraseFile, &file), noErr)
+        var bytes = UInt32(samples.count * 8)
+        XCTAssertEqual(AudioFileWriteBytes(try XCTUnwrap(file), false, 0, &bytes, samples), noErr)
+        AudioFileClose(try XCTUnwrap(file))
+        return try IRLoader.load(url: url)
     }
 }

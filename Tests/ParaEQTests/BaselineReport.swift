@@ -78,7 +78,7 @@ final class BaselineReport: XCTestCase {
 
     private func otherStages() {
         let l = Signals.noise(amplitude: 0.25, count: 24000), r = Signals.noise(amplitude: 0.25, count: 24000, seed: 7)
-        let ir = Signals.noise(amplitude: 0.05, count: 1300, seed: 3)
+        let ir = Signals.ir(amplitude: 0.05, count: 1300)
         let fir = FIRConvolver(impulseResponses: [ir])!
         let conv = OfflineChain.runStage(l, r, fir.process)
         var rows = [["FIR convolver, 1300 taps", f(Metrics.residualDB(conv.l, ReferenceDSP.convolve(l, ir, latency: fir.latency)))]]
@@ -86,7 +86,10 @@ final class BaselineReport: XCTestCase {
             let y = OfflineChain.runStage(l, r, Crossfeed(mode: mode, sampleRate: 48000).process)
             rows.append([name, f(Metrics.residualDB(y.l, ReferenceDSP.crossfeed(l, r, cutoff: cutoff, sampleRate: 48000).l))])
         }
-        section("Other stages, run alone", "RMS difference from double-precision references at 48 kHz, white noise peaking at −12 dBFS.",
+        let loud = Signals.noise(amplitude: 2, count: 24000)
+        rows.append(["Limiter, input peaking at +6 dBFS", f(Metrics.residualDB(OfflineChain.runStage(loud, r, Limiter(sampleRate: 48000).process).l,
+                                                                               ReferenceDSP.limiter(loud, r, sampleRate: 48000).l))])
+        section("Other stages, run alone", "RMS difference from double-precision references at 48 kHz, white noise peaking at −12 dBFS unless noted.",
                 ["Stage", "Residual (dBFS)"], rows)
     }
 
@@ -207,26 +210,25 @@ final class BaselineReport: XCTestCase {
         let noise = Signals.noise(amplitude: 0.25, count: 48000)
         for fs in Profiles.rates {
             let budget = 512 / fs
-            rows.append(["\(Int(fs))"] + [0.1, 0.25, 0.5, 1.0].map { seconds in
-                let taps = min(Int(fs * seconds), 131_072)
-                let ir = Signals.noise(amplitude: 0.001, count: taps, seed: 3)
+            rows.append(["\(Int(fs))"] + [0.1, 0.5, 1.0, 3.0].map { seconds in
+                let ir = Signals.ir(amplitude: 0.001, count: Int(fs * seconds))
                 let c = chain { $0.sampleRate = fs; $0.impulseResponses = [ir] }
                 _ = c.time(frames: 512, count: 20, input: noise)
                 let t = c.time(frames: 512, count: 150, input: noise).sorted()
                 let share = t[t.count / 2] / budget * 100
-                return f(share) + "%" + (share >= 100 ? " **overruns**" : "") + (Double(taps) < fs * seconds ? " (cut to 131072 taps)" : "")
+                return "\(f(share))% (worst \(f(t.last! / budget * 100))%)"
             })
         }
         section("Cost of an imported impulse response",
-                "Median share of the callback deadline for a flat EQ plus an IR of the given length, by engine rate.",
-                ["Rate", "0.1 s", "0.25 s", "0.5 s", "1 s"], rows)
+                "Median and worst share of the callback deadline for a flat EQ plus an IR of the given length, by engine rate.",
+                ["Rate", "0.1 s", "0.5 s", "1 s", "3 s (longest)"], rows)
     }
 
     private func performance() {
         var rows: [[String]] = []
         let noise = Signals.noise(amplitude: 0.25, count: 48000)
-        func ir(_ fs: Double, _ seconds: Double) -> [Float] {
-            var h = Signals.noise(amplitude: 0.01, count: Int(fs * seconds), seed: 3); h[0] = 0.8; return h
+        func ir(_ fs: Double, _ seconds: Double) -> [Double] {
+            var h = Signals.ir(amplitude: 0.01, count: Int(fs * seconds)); h[0] = 0.8; return h
         }
         let modes: [(String, (inout OfflineChain.Config) -> Void)] = [
             ("Bypass", { $0.bypassed = true }),

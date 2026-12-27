@@ -79,6 +79,34 @@ enum AudioDeviceManager {
         return 48000
     }
 
+    /// Whether every stream of the device hands its IOProc Float32 samples,
+    /// the only format the DSP chain reads and writes. Core Audio does this for
+    /// all ordinary devices. A stream that cannot be queried counts as fine, so
+    /// that only a format known to be wrong stops the engine.
+    static func usesFloat32Streams(_ deviceID: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr else { return true }
+        var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &streams) == noErr else { return true }
+        address.mSelector = kAudioStreamPropertyVirtualFormat
+        return streams.allSatisfy { stream in
+            var format = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            guard AudioObjectGetPropertyData(stream, &address, 0, nil, &size, &format) == noErr else { return true }
+            return isFloat32(format)
+        }
+    }
+
+    static func isFloat32(_ format: AudioStreamBasicDescription) -> Bool {
+        format.mFormatID == kAudioFormatLinearPCM && format.mBitsPerChannel == 32
+            && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
+    }
+
     // MARK: - Private helpers
 
     private static func buildDevice(_ deviceID: AudioDeviceID) -> AudioDevice? {

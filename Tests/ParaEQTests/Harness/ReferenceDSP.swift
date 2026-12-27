@@ -55,12 +55,12 @@ enum ReferenceDSP {
     }
 
     /// Direct (time-domain) convolution, delayed by `latency` samples.
-    static func convolve(_ x: [Float], _ h: [Float], latency: Int) -> [Double] {
-        let x = x.map(Double.init)
+    static func convolve(_ x: [some BinaryFloatingPoint], _ h: [Double], latency: Int) -> [Double] {
+        let x = x.map { Double($0) }
         var y = [Double](repeating: 0, count: x.count)
         x.withUnsafeBufferPointer { x in y.withUnsafeMutableBufferPointer { y in
             for (k, tap) in h.enumerated() where tap != 0 && k + latency < x.count {
-                var tap = Double(tap)
+                var tap = tap
                 let out = y.baseAddress! + k + latency
                 vDSP_vsmaD(x.baseAddress!, 1, &tap, out, 1, out, 1, vDSP_Length(x.count - k - latency))
             }
@@ -68,7 +68,26 @@ enum ReferenceDSP {
         return y
     }
 
-    static func crossfeed(_ l: [Float], _ r: [Float], cutoff: Float, sampleRate: Double)
+    /// The limiter's definition, computed the slow way: each output sample is
+    /// scaled by an envelope that follows the lowest gain any sample in the
+    /// lookahead window needs, dropping at once and recovering over 60 ms.
+    static func limiter(_ l: [Float], _ r: [Float], sampleRate: Double) -> (l: [Double], r: [Double]) {
+        let lookahead = Int(sampleRate * 0.005), ceiling = 0.985
+        let release = 1 - exp(-1 / (0.060 * sampleRate))
+        let gains = zip(l, r).map { min(1, ceiling / max(abs(Double($0)), abs(Double($1)))) }
+        var envelope = 1.0
+        var outL = [Double](repeating: 0, count: l.count), outR = outL
+        for i in 0..<l.count {
+            let lowest = gains[max(0, i - lookahead)...i].min()!
+            envelope = lowest < envelope ? lowest : envelope + release * (lowest - envelope)
+            guard i >= lookahead else { continue }
+            outL[i] = Double(l[i - lookahead]) * envelope
+            outR[i] = Double(r[i - lookahead]) * envelope
+        }
+        return (outL, outR)
+    }
+
+    static func crossfeed(_ l: [some BinaryFloatingPoint], _ r: [some BinaryFloatingPoint], cutoff: Float, sampleRate: Double)
         -> (l: [Double], r: [Double]) {
         let lp = [EQBand(frequency: cutoff, gain: 0, q: 0.7071, filterType: .lowPass, enabled: true)]
         let cross = pow(10, -9.5 / 20), direct = 1 / (1 + cross * 0.5)
@@ -103,6 +122,11 @@ enum Signals {
         }
     }
 
+    /// Noise as a stand-in for a dense impulse response.
+    static func ir(amplitude: Double, count: Int, seed: UInt64 = 3) -> [Double] {
+        noise(amplitude: amplitude, count: count, seed: seed).map(Double.init)
+    }
+
     static func impulse(amplitude: Float = 1, at index: Int = 0, count: Int) -> [Float] {
         var x = [Float](repeating: 0, count: count)
         x[index] = amplitude
@@ -118,7 +142,7 @@ enum Metrics {
     }
 
     /// RMS of (a − b) in dBFS over `range`.
-    static func residualDB(_ a: [Float], _ b: [Double], range: Range<Int>? = nil) -> Double {
+    static func residualDB(_ a: [some BinaryFloatingPoint], _ b: [Double], range: Range<Int>? = nil) -> Double {
         let r = range ?? 0..<min(a.count, b.count)
         return dB(rms(r.map { Double(a[$0]) - b[$0] }))
     }

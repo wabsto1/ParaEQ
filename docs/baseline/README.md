@@ -3,6 +3,26 @@
 - [measurements.md](measurements.md): Phase 0, the chain before any precision or
   headroom work. The findings below describe it. Kept for comparison.
 - [phase-1.md](phase-1.md): after moving the EQ and gains to double precision.
+- [phase-2.md](phase-2.md): after moving everything else, and fixing IR conversion.
+
+## What Phase 2 changed
+
+| | Before | Phase 2 |
+|---|---|---|
+| FIR convolver / crossfeed residual | −153 / −144 dBFS or better | −316 / −325 dBFS |
+| 44.1 kHz IR at 48 kHz, response at 18 / 20 kHz | −0.7 / −6.9 dB | within 0.0001 dB |
+| IR starting at its first sample, 44.1 → 48 / 96 kHz | −0.8 / −3.0 dB level | within 0.0001 dB |
+| Longest IR at 48 / 192 / 384 kHz | 2.7 / 0.68 / 0.34 s | 3 s |
+| 3 s IR, median and worst share of the deadline at 192 kHz | not possible | 3.7% / 8.6% |
+
+Latency is unchanged: 5 ms for the limiter, 512 samples more with an FIR stage.
+An IR that starts abruptly gains up to 1.5 ms when its rate is converted.
+
+The convolver and crossfeed were already accurate enough to be inaudible, so
+their lower residual is headroom, not something to listen for. The audible gain
+is in the IR conversion. The price is less even timing: with a 0.5 s stereo IR
+at 192 kHz the median callback is cheaper than in Phase 1 (61 against 75 µs), but
+one in 16 is longer, because long IRs do part of their work in larger blocks.
 
 ## What Phase 1 changed
 
@@ -61,7 +81,7 @@ This supports DSP-01: both need double precision. A flat EQ is not bit-exact
 either (about −90 dBFS at 48 kHz), because 0 dB bands still run as filters.
 
 **2. The convolver and crossfeed are already accurate** (−153 and −144 dBFS or
-better at 48 kHz). Converting them would gain little.
+better at 48 kHz). Converting them would gain little. *Converted in Phase 2.*
 
 **3. The limiter does not stop peaks between samples.** Output samples stay at or
 below −0.13 dBFS, but the reconstructed signal reached +2.3 dBTP on a 12 kHz sine
@@ -82,7 +102,7 @@ the callback deadline at 96 kHz but 159% at 192 kHz, which would drop out. The
 sample-rate fix makes this more likely: IRs are now resampled to the device's rate,
 so they have more taps. Before it, the same IR would have stayed at its 48 kHz
 length: cheaper, but with the wrong response. IRs are also cut at 131,072 taps
-(0.68 s at 192 kHz) without telling the user. The EQ is cheap: a 15-band
+(0.68 s at 192 kHz) without telling the user (*fixed in Phase 2*). The EQ is cheap: a 15-band
 profile has a p99 under 1% of the deadline up to 192 kHz.
 
 **7. Low-band edits bend the waveform.** Edits always reach the new response,

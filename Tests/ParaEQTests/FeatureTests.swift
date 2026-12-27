@@ -138,7 +138,7 @@ final class SpectrumTapTests: XCTestCase {
         }
         l.withUnsafeBufferPointer { buf in
             tap.writePre(l: buf.baseAddress!, r: buf.baseAddress!, frames: frames)
-            tap.writePost(l: buf.baseAddress!, r: buf.baseAddress!, frames: frames)
+            tap.writePost(l: l.map(Double.init), r: l.map(Double.init), frames: frames)
         }
         let freqs = FrequencyResponse.logFrequencies(count: 120)
         let (pre, post) = tap.analyze(frequencies: freqs)
