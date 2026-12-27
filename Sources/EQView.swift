@@ -71,7 +71,9 @@ struct EQView: View {
             footerSection
         }
         .environment(hintState)
-        .background(WindowAccessor { hostWindow = $0 })
+        .background(WindowAccessor(
+            onWindow: { hostWindow = $0 },
+            onVisibility: { engine.setHost($0, visible: $1) }))
         .onAppear {
             engine.presetLookup = { [weak presetManager] id in
                 presetManager?.allPresets.first { $0.id == id }
@@ -793,19 +795,63 @@ struct EQView: View {
 // MARK: - Window accessor
 //
 // Captures the NSWindow hosting a SwiftUI view, so the keyboard monitor can
-// tell which EQView instance an event belongs to.
+// tell which EQView instance an event belongs to, and reports whether that
+// window can be seen, so meters and spectrum stop while nobody is looking.
 
 private struct WindowAccessor: NSViewRepresentable {
     var onWindow: (NSWindow?) -> Void
+    var onVisibility: (ObjectIdentifier, Bool) -> Void
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
+    func makeNSView(context: Context) -> HostTrackingView {
+        let view = HostTrackingView()
+        view.onVisibility = onVisibility
         DispatchQueue.main.async { [weak view] in onWindow(view?.window) }
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
+    func updateNSView(_ nsView: HostTrackingView, context: Context) {
         DispatchQueue.main.async { [weak nsView] in onWindow(nsView?.window) }
+    }
+
+    static func dismantleNSView(_ nsView: HostTrackingView, coordinator: ()) {
+        nsView.stopTracking()
+    }
+}
+
+/// Reports its window's occlusion state. `onDisappear` is not enough: it fires
+/// when the panel or window closes, but not on minimize, app hide, or when
+/// other windows cover this one (gotcha 19).
+private final class HostTrackingView: NSView {
+    var onVisibility: ((ObjectIdentifier, Bool) -> Void)?
+    private var observer: NSObjectProtocol?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeObserver()
+        if let window {
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window, queue: nil) { [weak self] _ in self?.report() }
+        }
+        // Async: this can run inside a SwiftUI update, which must not change
+        // observed engine state.
+        DispatchQueue.main.async { [weak self] in self?.report() }
+    }
+
+    func stopTracking() {
+        removeObserver()
+        onVisibility?(ObjectIdentifier(self), false)
+        onVisibility = nil
+    }
+
+    private func report() {
+        onVisibility?(ObjectIdentifier(self),
+                      window?.occlusionState.contains(.visible) ?? false)
+    }
+
+    private func removeObserver() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
     }
 }
 

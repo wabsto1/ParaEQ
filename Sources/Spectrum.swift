@@ -106,6 +106,12 @@ final class SpectrumTap {
         return (smoothedPre, smoothedPost)
     }
 
+    /// Forget past spectra, so a display that was off starts from the present.
+    func resetSmoothing() {
+        smoothedPre = []
+        smoothedPost = []
+    }
+
     private func spectrumDB(ring: UnsafePointer<Float>, writeIdx: Int,
                             frequencies: [Double]) -> [Float] {
         // Snapshot the most recent n samples in chronological order.

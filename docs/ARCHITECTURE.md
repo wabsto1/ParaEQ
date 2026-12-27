@@ -91,6 +91,7 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/IRLoader.swift` | IR file decoding, and gain-preserving conversion to the engine rate |
 | `Sources/FrequencyResponse.swift` | Graph/auto-preamp math (same coefficients as audio) |
 | `Sources/Spectrum.swift` | Lock-free spectrum capture rings + Hann/FFT analysis (`SpectrumTap`) |
+| `Sources/MeterState.swift` | Which windows are visible (`VisibleHosts`) and the always-running peak decay (`PeakMeter`) |
 | `Sources/EditHistory.swift` | Generic undo/redo stack with gesture coalescing |
 | `Sources/BandUtils.swift` | Q↔octave conversion, suggested-band placement, graph auto-range, balance text entry (`BalanceEntry`) |
 | `Sources/AutoEQParser.swift` | Equalizer APO Parametric/GraphicEQ import + export |
@@ -226,6 +227,15 @@ These cost real debugging time; do not regress them.
     sample 0 up to 4 dB. `IRLoader.resample` does the conversion instead.
     `AVAudioFile` also rounds 32-bit integer files to Float32 when reading, and
     everything when writing, even with a Float64 processing format.
+19. **SwiftUI keeps drawing hidden windows.** A closed MenuBarExtra panel or
+    `Window` keeps its view tree, and every write to an `@Observable` property
+    it reads still re-runs the body and the `Canvas`. `onDisappear` fires on
+    close, but not on minimize, app hide, or when other windows cover this one.
+    `NSWindow.occlusionState` is right in all of these (on ~60 ms after opening,
+    off ~200 ms after closing), so `HostTrackingView` reports it to
+    `AudioEngine.setHost`, and the meter timer writes display properties only
+    while some host is visible. The timer itself keeps running for the status
+    log and watchdog. Measured on macOS 27.3.
 
 ## DSP notes
 
@@ -250,7 +260,7 @@ These cost real debugging time; do not regress them.
 - Spectrum analyzer: the IO thread writes mono-mixed samples into two
   2048-sample rings (single writer, plain stores — a read may tear by one
   callback at the seam, which the Hann window makes invisible). The meter
-  timer (30 fps, main thread) snapshots each ring, windows, runs
+  timer (30 fps, main thread), while a window is visible, snapshots each ring, windows, runs
   `vDSP_fft_zrip`, and peak-picks magnitudes into 120 log-spaced display
   bins (geometric-midpoint boundaries). Calibrated so a 0 dBFS sine reads
   0 dB (`refDB = 20·log10(N/2)` with the denormalized Hann window);
