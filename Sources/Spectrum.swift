@@ -68,19 +68,19 @@ final class SpectrumTap {
 
     // MARK: IO thread (realtime-safe)
 
-    func writePre(l: UnsafePointer<Float>, r: UnsafePointer<Float>, frames: Int) {
+    func writePre(l: UnsafePointer<Double>, r: UnsafePointer<Double>, frames: Int) {
         var idx = preWritePtr.pointee
         for f in 0..<frames {
-            preRing[idx & mask] = 0.5 * (l[f] + r[f])
+            preRing[idx & mask] = Float(0.5 * (l[f] + r[f]))
             idx &+= 1
         }
         preWritePtr.pointee = idx
     }
 
-    func writePost(l: UnsafePointer<Float>, r: UnsafePointer<Float>, frames: Int) {
+    func writePost(l: UnsafePointer<Double>, r: UnsafePointer<Double>, frames: Int) {
         var idx = postWritePtr.pointee
         for f in 0..<frames {
-            postRing[idx & mask] = 0.5 * (l[f] + r[f])
+            postRing[idx & mask] = Float(0.5 * (l[f] + r[f]))
             idx &+= 1
         }
         postWritePtr.pointee = idx
@@ -104,6 +104,12 @@ final class SpectrumTap {
             smoothedPost[i] = max(post[i], smoothedPost[i] - 3.0)
         }
         return (smoothedPre, smoothedPost)
+    }
+
+    /// Forget past spectra, so a display that was off starts from the present.
+    func resetSmoothing() {
+        smoothedPre = []
+        smoothedPost = []
     }
 
     private func spectrumDB(ring: UnsafePointer<Float>, writeIdx: Int,

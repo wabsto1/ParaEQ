@@ -1,5 +1,119 @@
 # Changelog
 
+## Unreleased
+
+More accurate EQ at every sample rate, headroom and true-peak protection, a fair
+way to compare presets, and easier preset editing. Measurements, methods and
+limits are in [docs/baseline](docs/baseline/README.md).
+
+**When you update from 2.3.0**, your current curve, saved presets and limiter stay
+as they are. Two things can sound different: Auto preamp may be lower (see Fixed),
+and built-in presets and newly added profiles differ slightly in the treble when
+the device doesn't run at 48 kHz. You can go back to 2.3.0 and keep your settings:
+Adaptive headroom becomes Auto, True Peak becomes the plain limiter, and filters
+use their native design.
+
+### Added
+- **Headroom modes** in the Pre row. *Auto* works as before, *Manual* is your
+  own setting, and the new *Adaptive* plays at full level and turns down only
+  when the music would clip. It then stays there until you change the preset or
+  press Reset Adaptive Trim, so loud passages never pump.
+- **Headroom settings** behind the gear in the Pre row: extra margin, the chain's
+  highest boost, and the peak level reached before the limiter.
+- **Output protection can be turned off.** Without the limiter there is no added
+  latency, and neutral settings pass samples through unchanged. Peaks over full
+  scale are then cut off. Protection stays on by default.
+- **48 kHz reference design.** Filters normally change shape slightly with the
+  device's sample rate, by up to 0.65 dB for a typical 15-band headphone profile
+  and over 4 dB for a strong 16 kHz band. "Like at 48 kHz" keeps the 48 kHz curve
+  at every rate, to within 0.01 dB for those profiles. It is the default for new
+  installs, built-in presets, AutoEQ profiles and imported files. Your current
+  curve and saved presets keep their native filters. The choice is stored with
+  presets and written to exported files as a comment.
+- **True Peak output protection.** The normal limiter only sees samples,
+  while the signal between them can peak higher: by 2.4 dB on a 12 kHz test tone
+  and over 5 dB on very loud noise. True Peak keeps those peaks under a ceiling
+  too (−1 dBTP, adjustable), with the same 5 ms of latency and a little more
+  processing. It is the default for new installs; after an update you keep the
+  limiter until you change it. Its readings are estimates, not a certified
+  measurement.
+- **Compare window** for two presets, or the current EQ and no EQ. Both sides are
+  aligned in time and matched in loudness, so the louder one has no advantage.
+  In tests with noise, differences of up to 3.7 dB came down to 0.05 dB or less.
+  ⌘B switches sides, and Keep makes the one you hear your current EQ.
+- The headroom settings show the added latency.
+- Saving suggests the name of your current preset, and keeping it updates that
+  preset instead of adding a second one. Built-in presets are never replaced.
+- The band list is sorted by frequency, also for presets with bands in another
+  order. A band you are editing moves to its new place when you pause.
+- LIM and CLIP indicators beside the level meter, and a warning when a manual
+  preamp is too high for the curve.
+
+### Fixed
+- **Auto preamp now covers everything that can raise the level**: GraphicEQ and
+  impulse responses, crossfeed, separate Left/Right and Mid/Side curves, very
+  narrow bands and boost below 20 Hz. It can therefore be lower than before: by
+  about 0.5 dB for a typical headphone profile with a low shelf, 1.5 dB more with
+  crossfeed, and by an impulse response's full gain.
+- **EQ applied at the wrong frequencies when the output device wasn't
+  running at the rate the tap reports** (typically 48 kHz). Filters were
+  designed for the tap's reported rate while audio ran at the device's: at
+  96 kHz a 3 kHz band landed near 6 kHz, at 44.1 kHz near 2.75 kHz. The
+  engine now designs every stage for the aggregate device's actual rate.
+- Auto-preamp is computed after the engine rate is known, not from the
+  previous session's rate.
+- Imported impulse responses are converted from the original file whenever
+  the engine rate changes, and keep their gain (resampling used to change
+  the level by the rate ratio, e.g. +0.7 dB for a 44.1 kHz IR at 48 kHz).
+- Long impulse responses no longer overload playback at high sample rates.
+  The convolver now uses vectorized real FFTs: a 0.5 s stereo IR at 192 kHz
+  typically takes about 2% of the available time instead of about 160%. GraphicEQ is
+  cheaper too. Latency is unchanged.
+- Live EQ edits are now really smoothed. They were meant to be, but the filter
+  switched almost completely within one sample, which put a kink in the
+  waveform on bass edits. Volume, balance, preamp and per-app gain changes
+  glide over the same 20 ms.
+- Impulse responses recorded at another rate than the device's keep their
+  treble and level. Conversion used to lose about 7 dB at 20 kHz (44.1 kHz IR
+  at 48 kHz), and up to 4 dB overall for responses that start abruptly.
+- Long impulse responses are no longer cut shorter at high sample rates without
+  notice. Up to 3 seconds are used at every rate, and ParaEQ says so if it has
+  to cut a longer one.
+- Very large audio buffers (over 4096 frames) are processed completely instead
+  of being cut off.
+- A single invalid (NaN or infinite) sample from an app no longer silences
+  the EQ until restart.
+- Meters and spectrum no longer keep running after the panel has been opened
+  once and closed again. They now stop whenever no ParaEQ window can be seen
+  (closed, minimized, hidden or fully covered) and resume when one appears.
+- The audio callback no longer allocates memory the first time it runs.
+- Output devices that also have inputs, such as USB interfaces and headsets: the
+  device's microphone or line input was processed instead of the system's audio.
+- Presets: saving one in L/R or Mid/Side mode no longer overwrites the other
+  channel's curve, the panel and the pop-out window no longer lose each other's
+  presets, and choosing a band layout no longer falls back to 10 bands.
+- A band added with ＋ is now selected, as intended.
+- The selected preset is remembered. After a relaunch the menu used to say Flat,
+  whatever curve was loaded, and the panel and pop-out could disagree.
+- A preset pinned to a device is also applied when ParaEQ resumes by itself after
+  login, and undo no longer skips back past it.
+- AutoEQ downloads work for headphones with spaces in their path.
+- Imported filters without a Q get Equalizer APO's defaults instead of 1.41.
+- Volume 0 is remembered instead of coming back as 100%.
+- Leaving bypass no longer plays leftovers of earlier audio.
+- Impulse responses with unusual sample rates load without a long pause.
+
+### Changed
+- The parametric EQ, preamp, balance, volume and app mixer now work in double
+  precision. Low bands at high sample rates were off by up to 0.3 dB for a
+  typical headphone profile at 192 kHz, and by several dB for very narrow
+  bass bands; they now match the response graph.
+- Convolution, crossfeed and the limiter work in double precision too, so
+  32-bit audio is left only at the input and the output.
+- Impulse response files with invalid samples are refused.
+- For developers: a small C target, `CAtomics`, provides two atomic operations, as
+  Swift's own need macOS 15. There are still no external dependencies.
+
 ## 2.3.0 — 2026-07-09
 
 ### Changed

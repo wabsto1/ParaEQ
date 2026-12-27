@@ -19,9 +19,9 @@ struct AppMixerSetting: Codable, Equatable {
     var muted: Bool = false
 
     var isNeutral: Bool { !muted && abs(gainDB) < 0.05 }
-    var linearGain: Float {
+    var linearGain: Double {
         if muted || gainDB <= -59.5 { return 0 }
-        return powf(10, gainDB / 20)
+        return pow(10, Double(gainDB) / 20)
     }
 }
 
@@ -29,7 +29,7 @@ struct AppMixerSetting: Codable, Equatable {
 struct AppException: Equatable {
     let bundleID: String
     let objectIDs: [AudioObjectID]
-    var gainLinear: Float
+    var gainLinear: Double
 }
 
 /// Mixer policy + state. Decides which apps need exception taps and when a

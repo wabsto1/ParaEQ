@@ -68,24 +68,16 @@ final class BiquadCoefficientTests: XCTestCase {
     }
 
     func testResponseCurveSumsBands() {
-        FrequencyResponse.sampleRate = fs
         let bands = [
             band(.parametric, freq: 100, gain: 6, q: 1.41),
             band(.parametric, freq: 100, gain: -2, q: 1.41),
         ]
-        let curve = FrequencyResponse.responseCurve(for: bands, pointCount: 200)
+        let curve = FrequencyResponse.responseCurve(for: bands, pointCount: 200, design: FilterDesign(sampleRate: fs))
         let freqs = FrequencyResponse.logFrequencies(count: 200)
         let idx = freqs.enumerated().min { abs($0.1 - 100) < abs($1.1 - 100) }!.0
         XCTAssertEqual(curve[idx], 4.0, accuracy: 0.1, "6 dB + (-2 dB) = 4 dB at 100 Hz")
     }
 
-    func testAutoPreampMatchesPeakBoost() {
-        FrequencyResponse.sampleRate = fs
-        let bands = [band(.parametric, freq: 1000, gain: 7.5, q: 1.41)]
-        XCTAssertEqual(FrequencyResponse.peakGainDB(for: bands), 7.5, accuracy: 0.1)
-        XCTAssertEqual(FrequencyResponse.peakGainDB(for: [band(.parametric, freq: 1000)]), 0,
-                       accuracy: 0.01, "flat EQ needs no preamp")
-    }
 }
 
 final class BiquadEQProcessingTests: XCTestCase {
@@ -219,6 +211,18 @@ final class AutoEQParserTests: XCTestCase {
         XCTAssertEqual(result.bands[1].filterType, .lowShelf)
         XCTAssertEqual(result.bands[2].filterType, .highShelf)
         XCTAssertFalse(result.bands[3].enabled)
+    }
+
+    /// The same defaults as Equalizer APO.
+    func testFiltersWithoutQ() {
+        let lines = ["HP Fc 80 Hz", "LP Fc 80 Hz", "BP Fc 80 Hz", "NO Fc 50 Hz", "PK Fc 80 Hz Gain 3 dB",
+                     "LS Fc 80 Hz Gain 0 dB", "HS Fc 80 Hz Gain 12 dB", "HPQ Fc 80 Hz Q 2"]
+        let q = AutoEQParser.parse(lines.map { "Filter: ON " + $0 }.joined(separator: "\n")).bands.map(\.q)
+        // Shelves with slope 0.9: 1/Q² = (A + 1/A)(1/0.9 − 1) + 2.
+        for (got, want) in zip(q, [0.7071, 0.7071, 0.7071, 30, 1.41, 0.6708, 0.6626, 2] as [Float]) {
+            XCTAssertEqual(got, want, accuracy: 0.0005)
+        }
+        XCTAssertEqual(q.count, lines.count)
     }
 
     func testBandwidthOctToQ() {
@@ -384,10 +388,10 @@ final class CrossoverFilterTests: XCTestCase {
 
     func testSectionCountExpandsForCascades() {
         var bands = makeDefaultBands()          // 10 single-section bands
-        XCTAssertEqual(BiquadEQ.sectionCount(for: bands, sampleRate: fs), 10)
+        XCTAssertEqual(BiquadEQ.sectionCount(for: bands), 10)
         bands[0].filterType = .bwHighPass24     // 2 sections
         bands[9].filterType = .lrLowPass24      // 2 sections
-        XCTAssertEqual(BiquadEQ.sectionCount(for: bands, sampleRate: fs), 12)
+        XCTAssertEqual(BiquadEQ.sectionCount(for: bands), 12)
         // update() must refuse a mismatched chain (engine rebuild required)
         let eq = BiquadEQ(bands: makeDefaultBands(), sampleRate: fs)!
         XCTAssertFalse(eq.update(bands: bands))
@@ -425,15 +429,7 @@ final class CrossoverFilterTests: XCTestCase {
 
 final class LimiterTests: XCTestCase {
     private func run(_ limiter: Limiter, input: [Float]) -> [Float] {
-        var l = input
-        var r = input
-        l.withUnsafeMutableBufferPointer { lp in
-            r.withUnsafeMutableBufferPointer { rp in
-                limiter.process(l: lp.baseAddress!, r: rp.baseAddress!,
-                                frames: input.count)
-            }
-        }
-        return l
+        OfflineChain.runStage(input, input, block: input.count, limiter.process).l.map(Float.init)
     }
 
     func testOutputNeverExceedsCeiling() {
@@ -501,7 +497,7 @@ final class PerChannelTests: XCTestCase {
                            filterType: .parametric, enabled: true)
         bandsR[2] = EQBand(frequency: 1000, gain: -6, q: 1.41,
                            filterType: .parametric, enabled: true)
-        let eq = try XCTUnwrap(BiquadEQ(bandsA: bandsL, bandsB: bandsR, sampleRate: fs))
+        let eq = try XCTUnwrap(BiquadEQ(bandsA: bandsL, bandsB: bandsR, design: .init(sampleRate: fs)))
 
         let frames = 48000
         let input = (0..<frames).map { sinf(2 * .pi * 1000 * Float($0) / Float(fs)) * 0.25 }
@@ -527,7 +523,7 @@ final class PerChannelTests: XCTestCase {
         // 5-band left vs 10-band right must both stay transparent when flat.
         let eq = try XCTUnwrap(BiquadEQ(bandsA: makeDefaultBands(.five),
                                         bandsB: makeDefaultBands(.ten),
-                                        sampleRate: fs))
+                                        design: .init(sampleRate: fs)))
         let frames = 4096
         var inp = (0..<frames).map { _ in Float.random(in: -0.5...0.5) }
         var outL = [Float](repeating: 0, count: frames)
@@ -554,28 +550,19 @@ final class CrossfeedTests: XCTestCase {
         let cf = Crossfeed(mode: .chuMoy, sampleRate: fs)
         let frames = 48000
         // Right-only content: lows at 100 Hz
-        var l = [Float](repeating: 0, count: frames)
-        var r = (0..<frames).map { sinf(2 * .pi * 100 * Float($0) / Float(fs)) * 0.5 }
-        l.withUnsafeMutableBufferPointer { lp in
-            r.withUnsafeMutableBufferPointer { rp in
-                cf.process(l: lp.baseAddress!, r: rp.baseAddress!, frames: frames)
-            }
+        let silence = [Float](repeating: 0, count: frames)
+        let r = (0..<frames).map { sinf(2 * .pi * 100 * Float($0) / Float(fs)) * 0.5 }
+        let l = OfflineChain.runStage(silence, r, cf.process).l
+        func rms(_ x: ArraySlice<Double>) -> Double {
+            sqrt(x.reduce(0) { $0 + $1 * $1 } / Double(x.count))
         }
-        func rms(_ x: ArraySlice<Float>) -> Float {
-            sqrtf(x.reduce(0) { $0 + $1 * $1 } / Float(x.count))
-        }
-        let bleedLowDB = 20 * log10f(rms(l[24000...]) / 0.3535)
+        let bleedLowDB = 20 * log10(rms(l[24000...]) / 0.3535)
 
         // Right-only content: highs at 8 kHz
         let cf2 = Crossfeed(mode: .chuMoy, sampleRate: fs)
-        var l2 = [Float](repeating: 0, count: frames)
-        var r2 = (0..<frames).map { sinf(2 * .pi * 8000 * Float($0) / Float(fs)) * 0.5 }
-        l2.withUnsafeMutableBufferPointer { lp in
-            r2.withUnsafeMutableBufferPointer { rp in
-                cf2.process(l: lp.baseAddress!, r: rp.baseAddress!, frames: frames)
-            }
-        }
-        let bleedHighDB = 20 * log10f(rms(l2[24000...]) / 0.3535)
+        let r2 = (0..<frames).map { sinf(2 * .pi * 8000 * Float($0) / Float(fs)) * 0.5 }
+        let l2 = OfflineChain.runStage(silence, r2, cf2.process).l
+        let bleedHighDB = 20 * log10(rms(l2[24000...]) / 0.3535)
 
         XCTAssertEqual(bleedLowDB, -9.5, accuracy: 1.5, "lows bleed at crossfeed level")
         XCTAssertLessThan(bleedHighDB, bleedLowDB - 15,
@@ -591,12 +578,12 @@ final class CrossfeedTests: XCTestCase {
 
 final class GraphicEQTests: XCTestCase {
     /// Frequency response of an FIR via direct DFT at one frequency.
-    private func firResponseDB(_ h: [Float], freq: Double, fs: Double) -> Double {
+    private func firResponseDB(_ h: [Double], freq: Double, fs: Double) -> Double {
         var re = 0.0, im = 0.0
         let w = 2 * Double.pi * freq / fs
         for (n, tap) in h.enumerated() {
-            re += Double(tap) * cos(w * Double(n))
-            im -= Double(tap) * sin(w * Double(n))
+            re += tap * cos(w * Double(n))
+            im -= tap * sin(w * Double(n))
         }
         return 20 * log10(max(sqrt(re * re + im * im), 1e-12))
     }
@@ -619,8 +606,8 @@ final class GraphicEQTests: XCTestCase {
         let nodes = [GraphicEQNode(frequency: 100, gainDB: 6),
                      GraphicEQNode(frequency: 10000, gainDB: -6)]
         let h = MinPhaseFIR.design(nodes: nodes, sampleRate: 48000)
-        let firstEnergy = h[..<512].reduce(Float(0)) { $0 + $1 * $1 }
-        let total = h.reduce(Float(0)) { $0 + $1 * $1 }
+        let firstEnergy = h[..<512].reduce(0.0) { $0 + $1 * $1 }
+        let total = h.reduce(0.0) { $0 + $1 * $1 }
         XCTAssertGreaterThan(firstEnergy / total, 0.95,
                              "minimum phase concentrates energy at t=0 (low latency)")
     }
@@ -638,23 +625,11 @@ final class GraphicEQTests: XCTestCase {
 final class ConvolverTests: XCTestCase {
     /// Push audio through in awkward chunk sizes to exercise the FIFOs.
     private func stream(_ conv: FIRConvolver, input: [Float], chunk: Int) -> [Float] {
-        var l = input
-        var r = input
-        var i = 0
-        l.withUnsafeMutableBufferPointer { lp in
-            r.withUnsafeMutableBufferPointer { rp in
-                while i < input.count {
-                    let n = min(chunk, input.count - i)
-                    conv.process(l: lp.baseAddress! + i, r: rp.baseAddress! + i, frames: n)
-                    i += n
-                }
-            }
-        }
-        return l
+        OfflineChain.runStage(input, input, block: chunk, conv.process).l.map(Float.init)
     }
 
     func testDeltaIRIsIdentityWithBlockLatency() throws {
-        var ir = [Float](repeating: 0, count: 2048)
+        var ir = [Double](repeating: 0, count: 2048)
         ir[0] = 1.0
         let conv = try XCTUnwrap(FIRConvolver(impulseResponses: [ir]))
         let input = (0..<4096).map { _ in Float.random(in: -0.5...0.5) }
@@ -666,7 +641,7 @@ final class ConvolverTests: XCTestCase {
     }
 
     func testScaledDelayedDelta() throws {
-        var ir = [Float](repeating: 0, count: 1024)
+        var ir = [Double](repeating: 0, count: 1024)
         ir[100] = 0.5   // 0.5× gain, 100-sample delay
         let conv = try XCTUnwrap(FIRConvolver(impulseResponses: [ir]))
         let input = (0..<4096).map { sinf(Float($0) * 0.05) * 0.4 }
@@ -679,7 +654,7 @@ final class ConvolverTests: XCTestCase {
 
     func testLongIRSpansPartitions() throws {
         // IR longer than one partition: two spikes 1000 samples apart
-        var ir = [Float](repeating: 0, count: 1600)
+        var ir = [Double](repeating: 0, count: 1600)
         ir[0] = 1.0
         ir[1000] = -0.5
         let conv = try XCTUnwrap(FIRConvolver(impulseResponses: [ir]))
@@ -704,7 +679,7 @@ final class ExportRoundTripTests: XCTestCase {
         bands[4] = EQBand(frequency: 9000, gain: -2, q: 0.71, filterType: .highShelf, enabled: true)
         bands[3].enabled = false   // disabled bands are omitted from export
         engine.bands = bands
-        engine.autoPreamp = false
+        engine.setHeadroomMode(.manual)
         engine.preamp = -4.5
 
         let text = engine.exportEqualizerAPOText()

@@ -9,75 +9,56 @@ import Foundation
 // of latency. No allocation in process() — realtime-safe.
 
 final class Limiter {
-    private let lookahead: Int
-    private let ceiling: Float
-    private let releaseCoef: Float
+    /// Samples from input to output.
+    var latency: Int { lookahead }
+    /// Highest sample it lets through.
+    static let defaultCeiling = 0.985
+    /// Lowest gain applied during the last `process` call; 1 = untouched.
+    private(set) var lowestGain = 1.0
 
-    private let delayL: UnsafeMutablePointer<Float>
-    private let delayR: UnsafeMutablePointer<Float>
+    private let lookahead: Int
+    private let ceiling: Double
+    private let releaseCoef: Double
+
+    private let delayL: UnsafeMutablePointer<Double>
+    private let delayR: UnsafeMutablePointer<Double>
     private var delayIdx = 0
 
-    // Monotonic deque over the lookahead window for sliding minimum gain.
-    private let dequeIdx: UnsafeMutablePointer<Int>
-    private let dequeVal: UnsafeMutablePointer<Float>
-    private let dequeCap: Int
-    private var dqHead = 0
-    private var dqCount = 0
-
-    private var envelope: Float = 1.0
-    private var sampleCounter = 0
+    private var needed: SlidingMinimum
+    private var envelope: Double = 1.0
 
     init(sampleRate: Double, lookaheadMs: Double = 5, releaseMs: Double = 60,
-         ceiling: Float = 0.985) {
+         ceiling: Double = Limiter.defaultCeiling) {
         lookahead = max(1, Int(sampleRate * lookaheadMs / 1000))
         self.ceiling = ceiling
-        releaseCoef = Float(1.0 - exp(-1.0 / (releaseMs / 1000 * sampleRate)))
+        releaseCoef = 1.0 - exp(-1.0 / (releaseMs / 1000 * sampleRate))
         delayL = .allocate(capacity: lookahead)
         delayL.initialize(repeating: 0, count: lookahead)
         delayR = .allocate(capacity: lookahead)
         delayR.initialize(repeating: 0, count: lookahead)
-        dequeCap = lookahead + 1
-        dequeIdx = .allocate(capacity: dequeCap)
-        dequeIdx.initialize(repeating: 0, count: dequeCap)
-        dequeVal = .allocate(capacity: dequeCap)
-        dequeVal.initialize(repeating: 1, count: dequeCap)
+        // One more than the delay: a sample still counts when it comes out.
+        needed = SlidingMinimum(window: lookahead + 1)
     }
 
     deinit {
         delayL.deallocate()
         delayR.deallocate()
-        dequeIdx.deallocate()
-        dequeVal.deallocate()
+        needed.deallocate()
     }
 
     /// Process planar stereo in place.
-    func process(l: UnsafeMutablePointer<Float>, r: UnsafeMutablePointer<Float>,
+    func process(l: UnsafeMutablePointer<Double>, r: UnsafeMutablePointer<Double>,
                  frames: Int) {
+        lowestGain = 1
         for i in 0..<frames {
             let inL = l[i]
             let inR = r[i]
 
             // Target gain for this incoming sample
             let peak = max(abs(inL), abs(inR))
-            let target: Float = peak > ceiling ? ceiling / peak : 1.0
+            let target: Double = peak > ceiling ? ceiling / peak : 1.0
 
-            // Sliding-window minimum: drop expired head, keep deque increasing.
-            // An entry pushed at iteration t constrains outputs up to and
-            // including t + lookahead (when its own delayed sample exits).
-            while dqCount > 0, dequeIdx[dqHead] < sampleCounter - lookahead {
-                dqHead = (dqHead + 1) % dequeCap
-                dqCount -= 1
-            }
-            while dqCount > 0,
-                  dequeVal[(dqHead + dqCount - 1) % dequeCap] >= target {
-                dqCount -= 1
-            }
-            let tail = (dqHead + dqCount) % dequeCap
-            dequeIdx[tail] = sampleCounter
-            dequeVal[tail] = target
-            dqCount += 1
-
-            let windowMin = dequeVal[dqHead]
+            let windowMin = needed.push(target)
 
             // Instant attack, exponential release
             if windowMin < envelope {
@@ -85,6 +66,8 @@ final class Limiter {
             } else {
                 envelope += releaseCoef * (windowMin - envelope)
             }
+
+            lowestGain = min(lowestGain, envelope)
 
             // Delayed audio × gain (+ hard safety clamp; NaN fails both
             // comparisons, so it needs its own branch or it reaches the DAC)
@@ -97,7 +80,45 @@ final class Limiter {
             delayIdx = (delayIdx + 1) % lookahead
             l[i] = outL
             r[i] = outR
-            sampleCounter += 1
         }
     }
+}
+
+/// The lowest of the last `window` values, in constant time per value on
+/// average. Realtime-safe. The owner must call `deallocate`.
+struct SlidingMinimum {
+    // Monotonic deque: indices ascending, values increasing from the head.
+    private let indices: UnsafeMutablePointer<Int>
+    private let values: UnsafeMutablePointer<Double>
+    private let window: Int
+    private var head = 0, count = 0, position = 0
+
+    init(window: Int) {
+        self.window = window
+        indices = .allocate(capacity: window)
+        indices.initialize(repeating: 0, count: window)
+        values = .allocate(capacity: window)
+        values.initialize(repeating: 0, count: window)
+    }
+
+    func deallocate() {
+        indices.deallocate()
+        values.deallocate()
+    }
+
+    mutating func push(_ value: Double) -> Double {
+        if count > 0, indices[head] <= position - window {
+            head = wrap(head + 1)
+            count -= 1
+        }
+        while count > 0, values[wrap(head + count - 1)] >= value { count -= 1 }
+        let tail = wrap(head + count)
+        indices[tail] = position
+        values[tail] = value
+        count += 1
+        position += 1
+        return values[head]
+    }
+
+    private func wrap(_ i: Int) -> Int { i >= window ? i - window : i }
 }

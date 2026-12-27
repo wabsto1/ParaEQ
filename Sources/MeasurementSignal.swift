@@ -43,7 +43,7 @@ enum MeasurementSignal {
     /// unit-RMS). Loud enough for a healthy SNR over room noise at the mic,
     /// quiet enough to be comfortable at any listening volume; peaks stay
     /// under the limiter's ceiling.
-    static let injectionAmplitude: Float = 0.1
+    static let injectionAmplitude = 0.1
 }
 
 // MARK: - Multitone stimulus
@@ -85,7 +85,7 @@ final class MultiTone {
     }
 
     /// Realtime-safe: no allocation, no locks.
-    func next() -> Float {
+    func next() -> Double {
         var s = 0.0
         for i in 0..<count {
             var p = phases[i] + increments[i]
@@ -93,6 +93,6 @@ final class MultiTone {
             phases[i] = p
             s += sin(p)
         }
-        return Float(s * amplitude)
+        return s * amplitude
     }
 }

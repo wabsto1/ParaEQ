@@ -4,9 +4,14 @@ struct AutoEQResult {
     var preamp: Float?
     var bands: [EQBand]
     var originalCount: Int
+    /// The rate the curve is meant for; nil = native. Only ParaEQ's exports
+    /// say; other files get the default, which is what most profiles assume.
+    var referenceRate: Double?
 }
 
 enum AutoEQParser {
+    /// A comment to other programs, followed by the rate in Hz or "native".
+    static let referenceRatePrefix = "# ParaEQ reference sample rate:"
 
     /// Parse an EqualizerAPO `GraphicEQ: f1 g1; f2 g2; …` line (AutoEQ
     /// GraphicEQ profile format). Returns nil if no such line exists.
@@ -32,9 +37,16 @@ enum AutoEQParser {
     static func parse(_ text: String) -> AutoEQResult {
         var preamp: Float?
         var bands: [EQBand] = []
+        var referenceRate: Double? = FilterDesign.defaultReferenceRate
 
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix(referenceRatePrefix) {
+                let value = trimmed.dropFirst(referenceRatePrefix.count).split(separator: " ").first
+                referenceRate = value.flatMap { Double($0) }
+                    .flatMap { ReferenceRateInfo(sampleRate: $0).usableRate }
+                continue
+            }
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
 
             // Preamp line: "Preamp: -6.2 dB"
@@ -59,7 +71,7 @@ enum AutoEQParser {
         if let p = preamp { preamp = min(max(p, -24), 24) }
         let originalCount = bands.count
         return AutoEQResult(preamp: preamp, bands: EQBand.sanitized(bands),
-                            originalCount: originalCount)
+                            originalCount: originalCount, referenceRate: referenceRate)
     }
 
     private static func parseFilterLine(_ line: String) -> EQBand? {
@@ -80,7 +92,7 @@ enum AutoEQParser {
         // Extract Fc, Gain, Q/BW
         var frequency: Float = 1000
         var gain: Float = 0
-        var q: Float = 1.41
+        var q: Float?
 
         for i in tokens.indices {
             let upper = tokens[i].uppercased()
@@ -102,7 +114,19 @@ enum AutoEQParser {
             }
         }
 
-        return EQBand(frequency: frequency, gain: gain, q: q, filterType: filterType, enabled: enabled)
+        return EQBand(frequency: frequency, gain: gain, q: q ?? defaultQ(filterType, gain: gain), filterType: filterType, enabled: enabled)
+    }
+
+    /// What Equalizer APO uses for a filter without Q or bandwidth.
+    private static func defaultQ(_ type: FilterType, gain: Float) -> Float {
+        switch type {
+        case .lowPass, .highPass, .bandPass: return 0.7071
+        case .bandStop: return 30
+        case .lowShelf, .highShelf:     // slope 0.9
+            let a = powf(10, gain / 40)
+            return 1 / sqrtf((a + 1 / a) * (1 / 0.9 - 1) + 2)
+        default: return 1.41
+        }
     }
 
     private static func mapFilterType(_ code: String) -> FilterType {

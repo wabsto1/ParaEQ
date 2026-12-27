@@ -60,8 +60,11 @@ explained in [Reference: terms and filter types](#reference-terms-and-filter-typ
 Top to bottom:
 
 - **Start/Stop** — engages or disengages processing. **A/B** (visible while
-  running) toggles bypass: the EQ, FIR, and crossfeed stages are skipped so
-  you can compare processed vs. unprocessed instantly.
+  running) toggles bypass: the preamp, EQ, FIR, and crossfeed are skipped so
+  you can compare processed vs. unprocessed instantly. Volume, balance and
+  output protection stay on. The two sides are not matched in loudness, and
+  the louder one tends to sound better. For a fair comparison, use the button
+  next to it: see [Comparing two sounds](#comparing-two-sounds).
 - **Pop-out** (window icon next to the title) — opens the same interface in
   a **resizable window** that stays open while you work in other apps; the
   graph grows with the window, which suits spectrum-watching. The panel and
@@ -100,9 +103,12 @@ Top to bottom:
 - **XFeed** — headphone crossfeed: Off, Chu Moy, or Jan Meier flavor.
   Crossfeed bleeds a low-passed, attenuated copy of each channel into the
   other, easing the "in-head" feeling of headphones.
-- **Pre** — preamp. **Auto** (recommended) lowers gain exactly enough that
-  your biggest EQ boost cannot clip; uncheck it for a manual preamp slider.
-- **Level meter** — post-limiter stereo peaks while running.
+- **Pre** — how ParaEQ makes room for boosts: **Auto** (recommended),
+  **Adaptive** or **Manual**. An orange triangle means a manual preamp is too
+  high for the curve. The gear opens the headroom settings. See
+  [Headroom and output protection](#headroom-and-output-protection).
+- **Level meter** — stereo output peaks while running. Beside it, **LIM** shows
+  how many dB the limiter is turning down, and **CLIP** that peaks were cut off.
 - **Preset row** — see Presets below. An **orange dot** next to the preset
   menu means your current curve has been edited away from the selected
   preset — use Save to keep it.
@@ -128,6 +134,9 @@ Top to bottom:
 - **＋** adds a band **centered in the largest gap** of your current layout,
   with Q matched to the gap width; **right-click a band row → Remove Band**
   deletes one.
+- The list is **sorted by frequency**. When you change a band's frequency, its row
+  moves to its new place once you pause. Only the list is sorted; presets keep
+  their own band order.
 - Click a band row to expand it: filter type, frequency (20 Hz–20 kHz, log),
   gain (±24 dB), and Q (0.1–30, log). The checkbox enables/disables the band.
 - **Q or octaves**: click the **Q** label (in a band row or its expanded
@@ -189,7 +198,7 @@ While the ParaEQ window is open:
 | **↑ / ↓** | Selected band's gain ±0.5 dB (**⇧** for ±0.1 dB) |
 | **← / →** | Selected band's frequency down/up one semitone (**⇧** for fine steps) |
 | **⌘Z / ⇧⌘Z** | Undo / redo EQ edits (slider drags count as one edit) |
-| **⌘B** | Toggle A/B bypass (while running) |
+| **⌘B** | Toggle A/B bypass (while running), or switch sides during a comparison |
 
 System-wide (even when ParaEQ isn't focused): **⌘⌃1–9** apply the first nine
 presets in menu order.
@@ -202,7 +211,9 @@ presets in menu order.
 - An **orange dot** appears when the current curve differs from the selected
   preset. Built-ins are never overwritten — Save your edited version under a
   new name.
-- **Save** (💾) stores the current curve under a name. **Delete** (🗑) removes
+- **Save** (💾) stores the current curve under a name. For one of your own presets
+  the name is filled in: keep it to update that preset, which also keeps its
+  pinned devices, or change it to save a new one. **Delete** (🗑) removes
   a custom preset.
 - **Import** (📄+) reads Equalizer APO / AutoEQ files — both `ParametricEQ.txt`
   (Preamp + Filter lines) and `GraphicEQ.txt` formats.
@@ -218,6 +229,26 @@ presets in menu order.
 - **Hotkeys**: ⌘⌃1 through ⌘⌃9 apply the first nine presets (menu order),
   system-wide, even when ParaEQ isn't focused.
 
+## Comparing two sounds
+
+The button next to A/B opens the **Compare** window. Choose what to play as **A**
+and **B** (the current EQ, no EQ, or any preset), press **Start Comparing**, and
+switch with the buttons or **⌘B**.
+
+- **Match loudness** turns the louder side down, so you judge the sound and not
+  the volume. ParaEQ measures while music plays and needs about 3 seconds of it.
+  Until then the status says *Measuring*. It keeps refining the match afterwards.
+- **Extra level for B** adjusts the match by ear. No measurement agrees with
+  everyone's hearing.
+- Both sides stay in step, also when only one uses GraphicEQ or an impulse response.
+- Presets play with the FIR, crossfeed and channel mode you use now. "No EQ" skips
+  those too.
+- **Keep A** or **Keep B** ends the comparison and makes that side your current EQ.
+  You can undo it, and saved presets don't change. **Done**, or closing the window,
+  returns to the sound you had.
+
+ParaEQ uses more processing power while comparing, and goes back to normal afterwards.
+
 ## GraphicEQ and convolution
 
 - Importing an AutoEQ **GraphicEQ** profile activates a FIR filter stage shown
@@ -230,7 +261,8 @@ presets in menu order.
 
 ### Latency
 
-The lookahead limiter adds a fixed 5 ms to everything. GraphicEQ and IR
+The limiter adds a fixed 5 ms to everything, in either kind, unless you turn output
+protection off. The headroom settings show the current total. GraphicEQ and IR
 convolution both run through the FIR stage, which processes in 512-sample
 blocks — about 10.7 ms more at 48 kHz. Normal device buffering applies on
 top in every case. In total: roughly 5–10 ms for parametric EQ alone,
@@ -239,20 +271,74 @@ video, may matter for rhythm games. The parametric-only path has no FIR
 stage; it only exists while a GraphicEQ curve or IR is loaded. Bluetooth
 devices add their own codec latency independently of ParaEQ.
 
-## Limiter
+## Headroom and output protection
 
-A lookahead limiter (not a clipper) protects the output: transients are caught
-before they clip, and steady content is transparent below the ceiling. With
-**Auto preamp** on you will rarely engage it; it exists as a safety net for
-manual preamp settings and IR filters.
+A boost can push music past full scale, where it distorts. The **Pre** menu
+decides how room is made for it:
+
+| Mode | What it does | Choose it for |
+|---|---|---|
+| **Auto** | Lowers the level by the largest boost anywhere in the curve, including GraphicEQ, impulse response and crossfeed | A level that never changes |
+| **Adaptive** | Plays at full level. When a peak would be too high, it turns down for good, in half-dB steps | More volume with quiet recordings |
+| **Manual** | Your own setting | Presets with their own preamp |
+
+Adaptive doesn't turn back up by itself, since that would make the music pump.
+Press **Reset Adaptive Trim** in the headroom settings, or choose a preset, to
+start again from full level.
+
+The gear beside the Pre value opens the **headroom settings**:
+
+- **Margin** — extra room for Auto and Adaptive. Auto is calculated for steady
+  tones, and music can peak a little higher. If LIM lights up often, try 1–3 dB.
+- **Chain peak** — the largest boost of everything together.
+- **Peak level** — the highest level before output protection in the last
+  10 seconds. Above 0 dBFS the protection had to step in.
+- **Output protection** — what happens to peaks that are too high anyway:
+  - **Limiter** turns them down smoothly. Below its ceiling
+    (−0.13 dBFS) it changes nothing. It adds 5 ms.
+  - **True Peak** (default) also limits the peaks *between* samples, to a ceiling
+    you choose (−1 dBTP unless you change it). It adds the same 5 ms and uses a little more processing
+    power. The settings show the highest true peak before and after it.
+  - **Off** adds no latency, but peaks over full scale are cut off and distort.
+    Use it with Auto and some margin. With a flat curve, full volume and centred
+    balance, ParaEQ then passes the audio through unchanged. macOS may still
+    convert it to your device's sample rate.
+- **Filter design** — see below.
+
+**Limiter or True Peak?** Limiter looks at samples. The analog signal between them
+can peak higher, usually by a little. That can distort in some DACs, or when the
+sound is encoded again on its way, as with Bluetooth. True Peak prevents it, but is
+slightly quieter on loud music and uses a little more power. Choose Limiter if that
+matters more to you. True Peak's readings are estimates, not those of a certified
+loudness meter. If you updated from 2.3, you still have Limiter until you change it.
+
+### Same curve at every sample rate
+
+Treble filters change shape a little with the device's sample rate. For most
+curves that is a few tenths of a dB, but a strong band around 16 kHz can differ
+by over 4 dB between 48 and 192 kHz.
+
+**Filter design → Like at 48 kHz** gives you the 48 kHz curve at every rate. The
+settings show how closely it is matched. This is the default, also for the built-in
+presets, AutoEQ profiles and imported files, because most published headphone
+profiles assume 48 kHz. **Native** works as in version 2.3 and earlier.
+
+The choice belongs to the curve, and presets you save remember it. Presets saved in
+2.3 or earlier stay Native, so they sound as before, and so does the curve you had
+when you updated. Exported files mention the choice in a comment that ParaEQ reads
+back. Other programs ignore that comment.
+
+A few extreme filters can't be matched well, mainly band passes far from their
+centre and strong cuts at 20 kHz. Bands that can't be matched at all keep their
+native design, and the settings tell you.
 
 ## Listening safely
 
 - **Turn the volume down before applying large boosts or unfamiliar
   presets.** An EQ boost is a real level increase — +6 dB at a frequency is
   double the amplitude there, at whatever volume you were already playing.
-- **Keep Auto preamp on** unless you know why you're disabling it. With it
-  off, large boosts drive the limiter into constant engagement, which is
+- **Keep the preamp on Auto** unless you know why you're changing it. With a
+  manual preamp that is too high, large boosts drive the limiter into constant engagement, which is
   audible as pumping.
 - **The limiter prevents digital clipping, not loud output.** A clean,
   unclipped signal can still be far too loud.
@@ -336,7 +422,7 @@ Q-adjustable Low/High Pass types are usually all you need.
 - **Preamp** — a plain gain stage *before* the EQ. Boosting a band can push
   peaks past digital full scale (0 dBFS), which would clip; lowering the
   preamp by the size of your biggest boost prevents that. **Auto** does this
-  calculation continuously from the actual response curve.
+  calculation continuously from the actual response of the whole chain.
 - **Limiter** — the safety net after everything else. It looks 5 ms ahead,
   and when a peak would exceed the ceiling it smoothly turns the level down
   just for that moment (and releases over ~60 ms) instead of flattening the
@@ -361,7 +447,7 @@ Q-adjustable Low/High Pass types are usually all you need.
   phase* (used for GraphicEQ) means the filter is arranged to respond as early
   as possible, with no pre-ringing (the FIR stage itself still adds ~11 ms —
   see [Latency](#latency)).
-- **Peak meter / dBFS** — the bars show the post-limiter peak level per
+- **Peak meter / dBFS** — the bars show the output peak level per
   channel. Digital audio clips at full scale (0 dBFS); the limiter's ceiling
   sits just below it.
 - **Spectrum analyzer** — a live view of how much energy the audio contains

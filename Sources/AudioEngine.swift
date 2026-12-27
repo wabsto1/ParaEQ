@@ -38,80 +38,23 @@ enum EngineLog {
 }
 
 /// Balance-calibration stimulus routing. Raw values are what the IOProc
-/// reads from `measurePtr` (0 = off, 1 = left, 2 = right).
+/// reads from `Controls.measure` (0 = off, 1 = left, 2 = right).
 enum MeasureChannel: Float {
     case off = 0, left = 1, right = 2
 }
 
 // MARK: - Realtime context (no allocation on the IO thread)
 
-/// Shared with the aggregate-device IOProc. The IOProc stages tap input as
-/// planar audio (applying preamp), runs the biquad chain, and writes the
-/// result to the device output buffers.
+/// Shared with the aggregate-device IOProc, which runs the chain from the tap
+/// input to the device output buffers.
 private final class IOCtx {
-    let eq: BiquadEQ
-    let limiter: Limiter
-    let crossfeed: Crossfeed?
-    let convolver: FIRConvolver?
-    let spectrum: SpectrumTap?
-    let midSide: Bool
-    let maxFrames: Int
-    let stageL: UnsafeMutablePointer<Float>
-    let stageR: UnsafeMutablePointer<Float>
-    let outL: UnsafeMutablePointer<Float>
-    let outR: UnsafeMutablePointer<Float>
-    let preampPtr: UnsafeMutablePointer<Float>
-    let volumePtr: UnsafeMutablePointer<Float>
-    let balancePtr: UnsafeMutablePointer<Float>
-    let bypassPtr: UnsafeMutablePointer<Float>
-    let peakLPtr: UnsafeMutablePointer<Float>
-    let peakRPtr: UnsafeMutablePointer<Float>
-    /// Balance calibration: 0 = off, 1 = stimulus to L, 2 = to R.
-    let measurePtr: UnsafeMutablePointer<Float>
-    /// Per-exception-slot linear gains (16 fixed slots; unused slots 0).
-    let appGainPtr: UnsafeMutablePointer<Float>
-    let tone: MultiTone
+    let chain: RenderChain
+    let levels: UnsafeMutablePointer<RenderChain.Levels>
     var callbackCount: UInt64 = 0
 
-    init(eq: BiquadEQ, limiter: Limiter, crossfeed: Crossfeed?,
-         convolver: FIRConvolver?, spectrum: SpectrumTap?, midSide: Bool,
-         maxFrames: Int,
-         preampPtr: UnsafeMutablePointer<Float>, volumePtr: UnsafeMutablePointer<Float>,
-         balancePtr: UnsafeMutablePointer<Float>, bypassPtr: UnsafeMutablePointer<Float>,
-         peakLPtr: UnsafeMutablePointer<Float>, peakRPtr: UnsafeMutablePointer<Float>,
-         measurePtr: UnsafeMutablePointer<Float>,
-         appGainPtr: UnsafeMutablePointer<Float>) {
-        self.eq = eq
-        self.limiter = limiter
-        self.crossfeed = crossfeed
-        self.convolver = convolver
-        self.spectrum = spectrum
-        self.midSide = midSide
-        self.maxFrames = maxFrames
-        self.preampPtr = preampPtr
-        self.volumePtr = volumePtr
-        self.balancePtr = balancePtr
-        self.bypassPtr = bypassPtr
-        self.peakLPtr = peakLPtr
-        self.peakRPtr = peakRPtr
-        self.measurePtr = measurePtr
-        self.appGainPtr = appGainPtr
-        tone = MultiTone(sampleRate: eq.sampleRate)
-        stageL = .allocate(capacity: maxFrames)
-        stageL.initialize(repeating: 0, count: maxFrames)
-        stageR = .allocate(capacity: maxFrames)
-        stageR.initialize(repeating: 0, count: maxFrames)
-        outL = .allocate(capacity: maxFrames)
-        outL.initialize(repeating: 0, count: maxFrames)
-        outR = .allocate(capacity: maxFrames)
-        outR.initialize(repeating: 0, count: maxFrames)
-    }
-
-    deinit {
-        stageL.deallocate()
-        stageR.deallocate()
-        outL.deallocate()
-        outR.deallocate()
+    init(chain: RenderChain, levels: UnsafeMutablePointer<RenderChain.Levels>) {
+        self.chain = chain
+        self.levels = levels
     }
 }
 
@@ -137,14 +80,17 @@ final class AudioEngine {
     var crossfeedMode: CrossfeedMode = .off
     /// GraphicEQ curve (minimum-phase FIR stage); nil = off.
     var graphicEQNodes: [GraphicEQNode]?
-    /// Loaded impulse response(s) for convolution; nil = off.
-    var impulseResponse: [[Float]]?
+    /// Loaded impulse response for convolution, at its file's own rate
+    /// (startIO converts it to the engine rate); nil = off.
+    var impulseResponse: ImpulseResponse?
     var impulseResponseName: String?
     var isRunning = false
     /// A/B comparison: true = tonal stages skipped (volume/limiter stay).
     var bypassed = false
     /// Resolves a preset ID to a preset (wired to the PresetManager by the UI).
     var presetLookup: ((String) -> EQPreset?)?
+    /// The preset the curve started from; edits don't change it.
+    private(set) var selectedPresetID = EQPreset.flat.id
     private var lastAutoProfileID: String?
 
     /// The band set currently shown/edited in the UI.
@@ -158,12 +104,41 @@ final class AudioEngine {
     /// nil = follow the system default output device
     var selectedOutput: AudioDevice?
     var volume: Float = 1.0
-    var preamp: Float = 0            // dB, auto-calculated or manual
-    var autoPreamp: Bool = true
+    /// Gain in front of the EQ, dB: the user's (manual), calculated (auto) or
+    /// 0 (adaptive, which trims after the EQ instead).
+    var preamp: Float = 0
+    private(set) var headroomMode: HeadroomMode = .auto
+    /// Extra room below full scale for auto and adaptive headroom, dB.
+    private(set) var headroomMargin: Float = 0
+    static let marginRange: ClosedRange<Float> = 0...12
+    private(set) var outputProtection: OutputProtection = .truePeak
+    /// Ceiling of the true-peak limiter, dBTP.
+    private(set) var truePeakCeilingDB = TruePeakLimiter.defaultCeilingDB
+    /// Delay added by the running chain, in samples.
+    private(set) var latency = 0
+    /// The comparison going on, if any. Never saved.
+    private(set) var comparison: ComparisonSetup?
+    private(set) var comparisonReading = Comparison.Reading()
+    /// Highest gain of the preamp-less tonal stages at any frequency, dB.
+    private(set) var peakGainDB: Double = 0
+    /// Rate the bands are meant for; nil = native, whatever the engine runs at.
+    private(set) var referenceRate: Double? = FilterDesign.defaultReferenceRate
+    /// Rate the engine runs at, or last ran at.
+    private(set) var sampleRate: Double = 48000
+    var design: FilterDesign { FilterDesign(sampleRate: sampleRate, referenceRate: referenceRate) }
+
+    /// How much too little a manual preamp lowers the level, dB; nil if enough.
+    var preampShortfallDB: Double? {
+        let excess = peakGainDB + Double(preamp)
+        return headroomMode == .manual && excess > 0.1 ? excess : nil
+    }
     var errorMessage: String?
+    /// Displayed levels and spectrum (dB per log-spaced bin). The meter timer
+    /// writes them only while a host view is visible: SwiftUI redraws hidden
+    /// windows too, so every write costs CPU (gotcha 19).
     var peakL: Float = 0
     var peakR: Float = 0
-    /// Live spectrum display (dB per log-spaced bin), fed by the meter timer.
+    private(set) var gainReading = GainMeter.Reading()
     var showSpectrum = true
     var spectrumPre: [Float] = []
     var spectrumPost: [Float] = []
@@ -174,7 +149,24 @@ final class AudioEngine {
     var deviceListGeneration = 0
     /// Which channel the calibration stimulus is playing on (.off = normal).
     private(set) var measureChannel: MeasureChannel = .off
+    @ObservationIgnored private var visibleHosts = VisibleHosts()
+    @ObservationIgnored private var peakMeter = PeakMeter()
+    @ObservationIgnored private var gainMeter = GainMeter()
+    /// Gain adaptive headroom holds; survives engine restarts.
+    @ObservationIgnored private var heldTrim = 1.0
     @ObservationIgnored private var spectrumTap: SpectrumTap?
+    /// Last engine-rate conversion of `impulseResponse`, so restarts at an
+    /// unchanged rate skip the resampling.
+    @ObservationIgnored private var convertedIR: (sampleRate: Double, taps: [[Double]], wasCut: Bool,
+                                                  magnitude: FIRMagnitude)?
+    /// Gain of the running FIR stage, for the headroom estimate.
+    @ObservationIgnored private var firMagnitude: FIRMagnitude?
+    /// Its impulse responses, for comparisons to build their own.
+    @ObservationIgnored private var firTaps: [[Double]]?
+    @ObservationIgnored private var activeComparison: Comparison?
+    @ObservationIgnored private var comparisonControls = Comparison.Controls() {
+        didSet { if comparisonControls != oldValue { activeComparison?.post(comparisonControls) } }
+    }
     @ObservationIgnored private let spectrumFreqs =
         FrequencyResponse.logFrequencies(count: 120)
     @ObservationIgnored private var history: EditHistory<EQEditState>!
@@ -186,12 +178,11 @@ final class AudioEngine {
     /// restart the engine (C1).
     private(set) var appExceptions: [AppException] = []
     /// Post-filter: only the exceptions that actually got a tap, in
-    /// tap-creation order. Slot i (appGainPtr, gain-only writes) and
+    /// tap-creation order. Slot i (controls.appGains, gain-only writes) and
     /// aggregate tap-list position i+1 both correspond to `realized[i]`.
     @ObservationIgnored private var realized: [AppException] = []
     @ObservationIgnored private var exceptionTapIDs: [AudioObjectID] = []
     @ObservationIgnored private var exceptionTapUUIDs: [UUID] = []
-    @ObservationIgnored private var appGainPtr: UnsafeMutablePointer<Float>?
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -200,13 +191,12 @@ final class AudioEngine {
     // macOS 26 requires a non-nil queue; nil silently registers no IOProc.
     private let ioQueue = DispatchQueue(label: "com.paraeq.io", qos: .userInteractive)
 
-    private var volumePtr: UnsafeMutablePointer<Float>?
-    private var balancePtr: UnsafeMutablePointer<Float>?
-    private var bypassPtr: UnsafeMutablePointer<Float>?
-    private var preampLinearPtr: UnsafeMutablePointer<Float>?
-    private var peakLPtr: UnsafeMutablePointer<Float>?
-    private var peakRPtr: UnsafeMutablePointer<Float>?
-    private var measurePtr: UnsafeMutablePointer<Float>?
+    /// What the render chain should be applying; every change is sent to it.
+    /// Main thread only.
+    @ObservationIgnored private var controls = RenderChain.Controls() {
+        didSet { ioCtx?.takeUnretainedValue().chain.post(controls) }
+    }
+    private var levelsPtr: UnsafeMutablePointer<RenderChain.Levels>?
     private var ioCtx: Unmanaged<IOCtx>?
     private var meterTimer: Timer?
     private var meterTicks = 0
@@ -256,64 +246,66 @@ final class AudioEngine {
             if let pid = deviceProfile(forUID: output.uid), pid != lastAutoProfileID,
                let preset = presetLookup?(pid) {
                 lastAutoProfileID = pid
-                bands = preset.bands
-                bandsB = preset.bands
-                if let p = preset.preamp { autoPreamp = false; preamp = p }
+                adopt(preset)
+                recordEditState()
                 EngineLog.log("Applied device profile preset '\(preset.name)'")
             }
 
-            volumePtr = .allocate(capacity: 1)
-            volumePtr!.initialize(to: volume)
-            balancePtr = .allocate(capacity: 1)
-            balancePtr!.initialize(to: balance)
-            bypassPtr = .allocate(capacity: 1)
-            bypassPtr!.initialize(to: bypassed ? 1 : 0)
-            peakLPtr = .allocate(capacity: 1)
-            peakLPtr!.initialize(to: 0)
-            peakRPtr = .allocate(capacity: 1)
-            peakRPtr!.initialize(to: 0)
-            measurePtr = .allocate(capacity: 1)
-            measurePtr!.initialize(to: 0)
-            appGainPtr = .allocate(capacity: 16)
-            appGainPtr!.initialize(repeating: 0, count: 16)
-            preampLinearPtr = .allocate(capacity: 1)
-            if autoPreamp { computeAutoPreamp() }
-            preampLinearPtr!.initialize(to: powf(10.0, preamp / 20.0))
+            levelsPtr = .allocate(capacity: 1)
+            levelsPtr!.initialize(to: .init())
+            controls = .init(volume: Double(volume), balance: Double(balance),
+                             bypassed: bypassed, trim: heldTrim,
+                             truePeakCeiling: Self.linear(dB: truePeakCeilingDB))
 
             let tapFormat = try createTap()
             // Seed by REALIZED order (C1/C2): slot i must line up with the
             // exception tap actually placed at aggregate position i+1, not
             // with the desired list (which may include apps whose tap
             // creation failed).
-            for (i, ex) in realized.enumerated() where i < 16 {
-                (appGainPtr! + i).pointee = ex.gainLinear
+            for (i, ex) in realized.enumerated() where i < RenderChain.appSlots {
+                controls.appGains[i] = ex.gainLinear
             }
-            FrequencyResponse.sampleRate = tapFormat.mSampleRate
+            // Everything rate-dependent below needs the aggregate's rate, so
+            // the aggregate must exist first. Auto-preamp evaluates the
+            // response at that rate too.
+            try createAggregate(outputUID: output.uid)
+            guard AudioDeviceManager.usesFloat32Streams(aggregateID) else {
+                throw EngineError.unsupportedFormat
+            }
+            sampleRate = AudioDeviceManager.processingSampleRate(
+                aggregate: AudioDeviceManager.nominalSampleRate(aggregateID),
+                tap: tapFormat.mSampleRate)
             guard let eq = BiquadEQ(
                 bandsA: bands,
                 bandsB: channelMode == .linked ? nil : bandsB,
-                sampleRate: tapFormat.mSampleRate) else {
+                design: design) else {
                 throw EngineError.noAudioUnit
             }
             biquad = eq
-            try createAggregate(outputUID: output.uid)
-            try startIO()
+            errorMessage = nil      // makeConvolver may report a non-fatal IR problem
+            let convolver = makeConvolver()
+            // Last, as it needs the final rate, coefficients and FIR stage.
+            updateHeadroom()
+            logDesign()
+            try startIO(eq: eq, convolver: convolver)
             activeOutputUID = output.uid
-            activeSampleRate = tapFormat.mSampleRate
             installSampleRateListener()
 
             isRunning = true
-            errorMessage = nil
+            attachComparison()      // one that was going on before a restart
+            // Catch a rate change that landed before the listener existed.
+            listenerQueue.async { [weak self] in self?.handleSampleRateChange() }
             UserDefaults.standard.set(true, forKey: "paraeq.wasRunning")
             activityToken = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .latencyCritical],
                 reason: "ParaEQ audio processing")
             startMeterTimer()
-            EngineLog.log(String(format: "Running: tap #%u agg #%u, %.0f Hz",
-                                 tapID, aggregateID, tapFormat.mSampleRate))
+            EngineLog.log(String(format: "Running: tap #%u agg #%u, %.0f Hz (tap format %.0f Hz)",
+                                 tapID, aggregateID, sampleRate, tapFormat.mSampleRate))
             scheduleStartWatchdog()
         } catch {
             teardown()
+            comparison = nil
             errorMessage = error.localizedDescription
             EngineLog.log("Start failed: \(error.localizedDescription)")
         }
@@ -350,6 +342,7 @@ final class AudioEngine {
     func stop(rememberOff: Bool = false) {
         meterTimer?.invalidate(); meterTimer = nil
         teardown()
+        if rememberOff { comparison = nil }
         if isRunning { EngineLog.log("Stopped\(rememberOff ? " (by user)" : "")") }
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
@@ -357,8 +350,9 @@ final class AudioEngine {
         }
         isRunning = false
         activeOutputUID = nil
-        peakL = 0; peakR = 0
-        spectrumPre = []; spectrumPost = []
+        peakMeter = PeakMeter()
+        gainMeter = GainMeter()
+        clearMeterDisplay()
         if rememberOff { UserDefaults.standard.set(false, forKey: "paraeq.wasRunning") }
         saveState()
     }
@@ -474,33 +468,54 @@ final class AudioEngine {
         try check(AudioHardwareCreateAggregateDevice(description as CFDictionary, &aggregateID))
     }
 
-    private func startIO() throws {
-        // FIR stage: explicit IR wins; otherwise GraphicEQ curve if set.
+    /// FIR stage: explicit IR wins; otherwise GraphicEQ curve if set. Also
+    /// sets `firMagnitude` and `firTaps` to match.
+    private func makeConvolver() -> FIRConvolver? {
         var convolver: FIRConvolver?
-        if let irs = impulseResponse {
-            convolver = FIRConvolver(impulseResponses: irs)
+        firMagnitude = nil
+        firTaps = nil
+        if let ir = impulseResponse {
+            let converted = engineTaps(for: ir)
+            convolver = FIRConvolver(impulseResponses: converted.taps)
+            if convolver == nil { errorMessage = "IR disabled: not enough memory" }
+            else { (firTaps, firMagnitude) = converted }
         } else if let nodes = graphicEQNodes, !nodes.isEmpty {
-            let fir = MinPhaseFIR.design(nodes: nodes, sampleRate: biquad!.sampleRate)
+            let fir = MinPhaseFIR.design(nodes: nodes, sampleRate: sampleRate)
             convolver = FIRConvolver(impulseResponses: [fir])
+            if convolver != nil {
+                firTaps = [fir]
+                firMagnitude = FIRMagnitude(impulseResponses: [fir], sampleRate: sampleRate)
+            }
         }
         if convolver != nil {
             EngineLog.log("FIR stage active (\(impulseResponseName ?? "GraphicEQ"))")
         }
-        let spectrum = SpectrumTap(sampleRate: biquad!.sampleRate)
+        return convolver
+    }
+
+    private func tonalStages(eq: BiquadEQ, convolver: FIRConvolver?,
+                             settings: TonalStages.Settings) -> TonalStages {
+        TonalStages(eq: eq, convolver: convolver,
+                    crossfeed: crossfeedMode == .off ? nil
+                        : Crossfeed(mode: crossfeedMode, sampleRate: sampleRate),
+                    midSide: channelMode == .midSide, settings: settings)
+    }
+
+    private func startIO(eq: BiquadEQ, convolver: FIRConvolver?) throws {
+        let spectrum = SpectrumTap(sampleRate: sampleRate)
         spectrumTap = spectrum
-        let ctx = IOCtx(eq: biquad!,
-                        limiter: Limiter(sampleRate: biquad!.sampleRate),
-                        crossfeed: crossfeedMode == .off ? nil
-                            : Crossfeed(mode: crossfeedMode, sampleRate: biquad!.sampleRate),
-                        convolver: convolver,
-                        spectrum: spectrum,
-                        midSide: channelMode == .midSide,
-                        maxFrames: 4096,
-                        preampPtr: preampLinearPtr!, volumePtr: volumePtr!,
-                        balancePtr: balancePtr!, bypassPtr: bypassPtr!,
-                        peakLPtr: peakLPtr!, peakRPtr: peakRPtr!,
-                        measurePtr: measurePtr!,
-                        appGainPtr: appGainPtr!)
+        let protection: RenderChain.Protection = switch outputProtection {
+        case .none: .none
+        case .limiter: .limiter(Limiter(sampleRate: sampleRate))
+        case .truePeak: .truePeak(TruePeakLimiter(sampleRate: sampleRate, ceiling: controls.truePeakCeiling))
+        }
+        let chain = RenderChain(
+            tonal: tonalStages(eq: eq, convolver: convolver, settings: controls.tonal),
+            protection: protection, spectrum: spectrum, sampleRate: sampleRate, controls: controls,
+            taps: 1 + exceptionTapUUIDs.count)
+        latency = chain.latency
+        EngineLog.log(String(format: "Latency: %d samples (%.1f ms)", latency, latencyMs))
+        let ctx = IOCtx(chain: chain, levels: levelsPtr!)
         let um = Unmanaged.passRetained(ctx)
         ioCtx = um
 
@@ -509,112 +524,41 @@ final class AudioEngine {
             let c = um.takeUnretainedValue()
             c.callbackCount &+= 1
 
-            // 1. Stage tap input as planar L/R
-            //    (handles interleaved or planar input layouts).
-            let bypassed = c.bypassPtr.pointee > 0.5
-            let preamp = bypassed ? 1.0 : c.preampPtr.pointee
-            let inABL = UnsafeMutableAudioBufferListPointer(
-                UnsafeMutablePointer(mutating: inInputData))
-            let frames = InputStaging.stage(
-                inABL: inABL, stageL: c.stageL, stageR: c.stageR,
-                appGains: c.appGainPtr, maxFrames: c.maxFrames)
-            guard frames > 0 else { return }
-            // Pre-EQ spectrum sees the raw source, before preamp.
-            c.spectrum?.writePre(l: c.stageL, r: c.stageR, frames: frames)
-            if preamp != 1.0 {
-                for f in 0..<frames {
-                    c.stageL[f] *= preamp
-                    c.stageR[f] *= preamp
-                }
-            }
-
-            // 2. [M/S encode] → biquad chain → [M/S decode] → FIR → crossfeed
-            //    → balance + volume → lookahead limiter.
-            //    Bypass (A/B) skips all tonal stages but keeps volume/limiter.
-            if bypassed {
-                for f in 0..<frames {
-                    c.outL[f] = c.stageL[f]
-                    c.outR[f] = c.stageR[f]
-                }
-            } else {
-                if c.midSide {
-                    for f in 0..<frames {
-                        let m = (c.stageL[f] + c.stageR[f]) * 0.5
-                        let s = (c.stageL[f] - c.stageR[f]) * 0.5
-                        c.stageL[f] = m
-                        c.stageR[f] = s
-                    }
-                }
-                c.eq.process(inL: c.stageL, inR: c.stageR,
-                             outL: c.outL, outR: c.outR, frames: frames)
-                if c.midSide {
-                    for f in 0..<frames {
-                        let m = c.outL[f]
-                        let s = c.outR[f]
-                        c.outL[f] = m + s
-                        c.outR[f] = m - s
-                    }
-                }
-                c.convolver?.process(l: c.outL, r: c.outR, frames: frames)
-                c.crossfeed?.process(l: c.outL, r: c.outR, frames: frames)
-            }
-            let vol = c.volumePtr.pointee
-            let bal = c.balancePtr.pointee
-            let gL = vol * (bal > 0 ? 1 - bal : 1)
-            let gR = vol * (bal < 0 ? 1 + bal : 1)
-            if gL != 1.0 || gR != 1.0 {
-                for f in 0..<frames {
-                    c.outL[f] *= gL
-                    c.outR[f] *= gR
-                }
-            }
-            // Balance calibration: replace program audio with the multitone
-            // stimulus on one channel. Injected after balance/volume so
-            // current settings cannot skew the per-ear measurement; the
-            // limiter stays as a safety ceiling.
-            let measure = c.measurePtr.pointee
-            if measure != 0 {
-                let toL = measure == 1
-                for f in 0..<frames {
-                    let s = c.tone.next() * MeasurementSignal.injectionAmplitude
-                    c.outL[f] = toL ? s : 0
-                    c.outR[f] = toL ? 0 : s
-                }
-            }
-            c.limiter.process(l: c.outL, r: c.outR, frames: frames)
-            c.spectrum?.writePost(l: c.outL, r: c.outR, frames: frames)
-            let srcL = c.outL
-            let srcR = c.outR
-
-            // 3. Peaks + copy to device output buffers.
-            var peakL = c.peakLPtr.pointee
-            var peakR = c.peakRPtr.pointee
-            let outABL = UnsafeMutableAudioBufferListPointer(outOutputData)
-            var outChannel = 0
-            for buf in outABL {
-                let n = max(Int(buf.mNumberChannels), 1)
-                guard let data = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                let outFrames = Int(buf.mDataByteSize) / (n * 4)
-                for ch in 0..<n {
-                    let left = outChannel % 2 == 0
-                    let src = left ? srcL : srcR
-                    let count = min(outFrames, frames)
-                    var peak = left ? peakL : peakR
-                    for f in 0..<count {
-                        let x = src[f]
-                        data[f * n + ch] = x
-                        let a = x < 0 ? -x : x
-                        if a > peak { peak = a }
-                    }
-                    for f in count..<outFrames { data[f * n + ch] = 0 }
-                    if left { peakL = peak } else { peakR = peak }
-                    outChannel += 1
-                }
-            }
-            c.peakLPtr.pointee = peakL
-            c.peakRPtr.pointee = peakR
+            let levels = c.chain.render(
+                input: UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData)),
+                output: UnsafeMutableAudioBufferListPointer(outOutputData))
+            // The meter timer resets these; keep the highest until it does.
+            c.levels.pointee.merge(levels)
         })
         try check(AudioDeviceStart(aggregateID, procID))
+    }
+
+    private func engineTaps(for ir: ImpulseResponse) -> (taps: [[Double]], magnitude: FIRMagnitude) {
+        if convertedIR?.sampleRate != sampleRate {
+            let (taps, wasCut) = IRLoader.taps(for: ir, targetSampleRate: sampleRate)
+            convertedIR = (sampleRate, taps, wasCut,
+                           FIRMagnitude(impulseResponses: taps, sampleRate: sampleRate))
+            EngineLog.log(String(format: "IR converted %.0f → %.0f Hz (%d taps)%@",
+                                 ir.sampleRate, sampleRate, taps[0].count, wasCut ? ", cut short" : ""))
+        }
+        if convertedIR!.wasCut {
+            errorMessage = String(format: "IR is too long: only its first %g s are used", IRLoader.maxSeconds)
+        }
+        return (convertedIR!.taps, convertedIR!.magnitude)
+    }
+
+    private func logDesign() {
+        var parts = [String(format: "Headroom: %@, chain peak %+.2f dB, preamp %.2f dB, margin %.1f dB, protection %@",
+                            headroomMode.rawValue, peakGainDB, preamp, headroomMargin, outputProtection.rawValue)]
+        if let referenceRate {
+            parts.append(String(format: "filters designed for %.0f Hz", referenceRate))
+        }
+        for a in channelMode == .linked ? [bands] : [bands, bandsB] {
+            guard let fit = design.accuracy(for: a) else { continue }
+            parts.append(String(format: "fitted at %.0f Hz within %.3f dB (rms %.3f), %d fallbacks",
+                                sampleRate, fit.maxErrorDB, fit.rmsErrorDB, fit.fallbacks))
+        }
+        EngineLog.log(parts.joined(separator: "; "))
     }
 
     // MARK: - Device-change handling
@@ -649,7 +593,6 @@ final class AudioEngine {
     // Listen on the aggregate (it mirrors the main sub-device clock) and
     // restart when the rate actually differs.
 
-    private var activeSampleRate: Double = 0
     private var rateListenerBlock: AudioObjectPropertyListenerBlock?
 
     private var nominalRateAddress: AudioObjectPropertyAddress {
@@ -684,16 +627,12 @@ final class AudioEngine {
     private func handleSampleRateChange() {
         let device = aggregateID
         guard device != kAudioObjectUnknown else { return }
-        var rate: Double = 0
-        var size = UInt32(MemoryLayout<Double>.size)
-        var addr = nominalRateAddress
-        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &rate) == noErr
-        else { return }
+        guard let rate = AudioDeviceManager.nominalSampleRate(device) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isRunning, rate > 0,
-                  abs(rate - self.activeSampleRate) > 0.5 else { return }
+                  abs(rate - self.sampleRate) > 0.5 else { return }
             EngineLog.log(String(format: "Nominal rate changed %.0f → %.0f Hz; restarting",
-                                 self.activeSampleRate, rate))
+                                 self.sampleRate, rate))
             self.restart()
         }
     }
@@ -730,13 +669,17 @@ final class AudioEngine {
     struct EQEditState: Equatable {
         var bands: [EQBand]
         var bandsB: [EQBand]
+        /// 0 unless manual: the other modes calculate it, also from settings
+        /// that undo leaves alone.
         var preamp: Float
-        var autoPreamp: Bool
+        var headroomMode: HeadroomMode
+        var referenceRate: Double?
     }
 
     private var currentEditState: EQEditState {
         EQEditState(bands: bands, bandsB: bandsB,
-                    preamp: preamp, autoPreamp: autoPreamp)
+                    preamp: headroomMode == .manual ? preamp : 0, headroomMode: headroomMode,
+                    referenceRate: referenceRate)
     }
 
     private func recordEditState() {
@@ -760,9 +703,9 @@ final class AudioEngine {
             || state.bandsB.count != bandsB.count
         bands = state.bands
         bandsB = state.bandsB
-        autoPreamp = state.autoPreamp
-        preamp = state.preamp
-        preampLinearPtr?.pointee = powf(10.0, state.preamp / 20.0)
+        referenceRate = state.referenceRate
+        if state.headroomMode != headroomMode { switchHeadroom(to: state.headroomMode) }
+        if state.headroomMode == .manual { preamp = state.preamp }
         bandStructureChanged(countChanged: countChanged)
         canUndo = history.canUndo
         canRedo = history.canRedo
@@ -776,15 +719,24 @@ final class AudioEngine {
 
     func applyAllBands() {
         let setB = channelMode == .linked ? nil : bandsB
-        if let biquad, !biquad.update(bandsA: bands, bandsB: setB), isRunning {
+        if let biquad, !biquad.update(bandsA: bands, bandsB: setB, referenceRate: referenceRate), isRunning {
             // Section count changed (crossover type toggled) — rebuild chain.
             restart()
             recordEditState()
             return
         }
-        if autoPreamp { computeAutoPreamp() }
+        updateHeadroom()
         recordEditState()
         scheduleSave()
+    }
+
+    /// Design the filters for this rate, or natively (nil). The bands keep
+    /// their numbers; the running filters glide to their new response.
+    func setReferenceRate(_ rate: Double?) {
+        guard rate != referenceRate else { return }
+        referenceRate = rate
+        applyAllBands()
+        if isRunning { logDesign() }
     }
 
     func setChannelMode(_ mode: ChannelMode) {
@@ -806,13 +758,13 @@ final class AudioEngine {
     func setCrossfeedMode(_ mode: CrossfeedMode) {
         guard mode != crossfeedMode else { return }
         crossfeedMode = mode
-        if isRunning { restart() }
+        if isRunning { restart() } else { updateHeadroom() }
         scheduleSave()
     }
 
     func setBalance(_ value: Float) {
         balance = value
-        balancePtr?.pointee = value
+        controls.balance = Double(value)
         scheduleSave()
     }
 
@@ -820,12 +772,157 @@ final class AudioEngine {
     /// audio on one channel while active).
     func setMeasureChannel(_ channel: MeasureChannel) {
         measureChannel = channel
-        measurePtr?.pointee = channel.rawValue
+        controls.measure = channel.rawValue
     }
 
     func setBypassed(_ on: Bool) {
         bypassed = on
-        bypassPtr?.pointee = on ? 1 : 0
+        controls.bypassed = on
+    }
+
+    // MARK: - A/B comparison
+
+    /// What a side of a comparison plays. Presets are copied, so nothing that
+    /// happens to them later matters.
+    enum ComparisonSource: Equatable {
+        /// The EQ being edited, live.
+        case current
+        /// No preamp, EQ, FIR or crossfeed.
+        case reference
+        case preset(EQPreset)
+    }
+
+    struct ComparisonSetup: Equatable {
+        var a: ComparisonSource, b: ComparisonSource
+        var showingB = false
+        /// Turn the louder side down to match.
+        var matching = true
+        /// Extra level of B, dB.
+        var offsetDB: Float = 0
+
+        var heard: ComparisonSource { showingB ? b : a }
+    }
+
+    static let comparisonOffsetRange: ClosedRange<Float> = -12...12
+
+    /// Compare two sources, or change those being compared. The normal path
+    /// goes on running underneath, so nothing restarts.
+    func compare(_ a: ComparisonSource, _ b: ComparisonSource) {
+        guard isRunning else { return }
+        var setup = comparison ?? ComparisonSetup(a: a, b: b)
+        guard comparison == nil || setup.a != a || setup.b != b else { return }
+        setup.a = a
+        setup.b = b
+        comparison = setup
+        attachComparison()
+    }
+
+    /// Back to the normal sound, exactly as it was.
+    func endComparison() {
+        guard comparison != nil else { return }
+        comparison = nil
+        activeComparison = nil
+        ioCtx?.takeUnretainedValue().chain.compare(nil)
+        EngineLog.log("Comparison ended")
+    }
+
+    /// End the comparison with the side being heard as the current EQ.
+    func keepComparisonChoice() {
+        guard let heard = comparison?.heard, heard != .reference else { return }
+        endComparison()
+        if case .preset(let preset) = heard {
+            applyPreset(preset)
+        }
+    }
+
+    func setComparison(showingB: Bool? = nil, matching: Bool? = nil, offsetDB: Float? = nil) {
+        guard var setup = comparison else { return }
+        if let showingB { setup.showingB = showingB }
+        if let matching { setup.matching = matching }
+        if let offsetDB {
+            setup.offsetDB = min(max(offsetDB, Self.comparisonOffsetRange.lowerBound), Self.comparisonOffsetRange.upperBound)
+        }
+        comparison = setup
+        updateComparisonControls()
+    }
+
+    /// The A/B button and ⌘B: the other side of the comparison, or bypass.
+    func toggleAB() {
+        if let comparison { setComparison(showingB: !comparison.showingB) } else { setBypassed(!bypassed) }
+    }
+
+    private func attachComparison() {
+        guard let comparison, let chain = ioCtx?.takeUnretainedValue().chain else { return }
+        activeComparison = nil
+        comparisonReading = .init()
+        refreshComparisonSettings()
+        guard let a = comparisonStages(comparison.a, settings: comparisonControls.a),
+              let b = comparisonStages(comparison.b, settings: comparisonControls.b) else {
+            endComparison()
+            errorMessage = "Cannot compare: not enough memory"
+            return
+        }
+        let new = Comparison(a: a, b: b, liveLatency: firTaps == nil ? 0 : FIRConvolver.blockSize,
+                             sampleRate: sampleRate, controls: comparisonControls)
+        activeComparison = new
+        chain.compare(new)
+        EngineLog.log("Comparing A (\(comparison.a.logName)) with B (\(comparison.b.logName))")
+    }
+
+    /// A preset is heard as if it were applied: with the FIR stage, crossfeed
+    /// and channel mode in use, which presets do not store.
+    private func comparisonStages(_ source: ComparisonSource, settings: TonalStages.Settings) -> Comparison.Source? {
+        switch source {
+        case .current: return .live
+        case .reference: return .reference
+        case .preset(let preset):
+            let bands = EQBand.sanitized(preset.bands)
+            let convolver = firTaps.flatMap { FIRConvolver(impulseResponses: $0) }
+            guard (convolver == nil) == (firTaps == nil),
+                  let eq = BiquadEQ(bandsA: bands, bandsB: channelMode == .linked ? nil : bands,
+                                    design: FilterDesign(sampleRate: sampleRate, referenceRate: preset.referenceRate))
+            else { return nil }
+            return .stages(tonalStages(eq: eq, convolver: convolver, settings: settings))
+        }
+    }
+
+    /// The headroom a preset would get if it were applied.
+    func comparisonSettings(_ source: ComparisonSource) -> TonalStages.Settings {
+        guard case .preset(let preset) = source else { return .init() }
+        var settings = TonalStages.Settings(preamp: Self.linear(dB: preamp), trimResets: controls.trimResets)
+        if let p = preset.preamp, p.isFinite {
+            settings.preamp = Self.linear(dB: min(max(p, -24), 24))
+        } else if headroomMode == .auto {
+            let bands = EQBand.sanitized(preset.bands)
+            let peak = Headroom.peakGainDB(
+                bands: bands, bandsB: bands, channelMode: channelMode, crossfeed: crossfeedMode, fir: firMagnitude,
+                design: FilterDesign(sampleRate: sampleRate, referenceRate: preset.referenceRate))
+            settings.preamp = Self.linear(dB: automaticPreamp(peakGainDB: peak))
+        } else {
+            settings.adaptiveCeiling = controls.adaptiveCeiling
+        }
+        return settings
+    }
+
+    /// After anything that changes how a side sounds: adjust its headroom and
+    /// measure the loudness again.
+    private func refreshComparisonSettings() {
+        guard let comparison else { return }
+        var new = comparisonControls
+        new.a = comparisonSettings(comparison.a)
+        new.b = comparisonSettings(comparison.b)
+        if new != comparisonControls || comparison.a == .current || comparison.b == .current { new.restarts += 1 }
+        comparisonControls = new
+        updateComparisonControls()
+    }
+
+    private func updateComparisonControls() {
+        guard let comparison else { return }
+        var new = comparisonControls
+        new.showingB = comparison.showingB
+        new.matching = comparison.matching
+        new.offsetDB = Double(comparison.offsetDB)
+        comparisonControls = new
     }
 
     // MARK: - App mixer (per-app exception taps)
@@ -858,7 +955,7 @@ final class AudioEngine {
             // membership restart must survive gain-only writes: restart()
             // -> start() -> createTap() rebuilds `realized` from the latest
             // `appExceptions` (set just above on every call, including
-            // gain-only ones) and reseeds appGainPtr from it, so these slot
+            // gain-only ones) and reseeds the gain slots from it, so these slot
             // writes are never lost — merely superseded by the fuller
             // rebuild. Only a NEW membership change (the `else` branch
             // below) should cancel-and-replace the pending item.
@@ -867,13 +964,11 @@ final class AudioEngine {
             // failed/dropped tap can make the two lists diverge in count.
             // For each tap that actually exists, look up its fresh gain by
             // bundleID in the incoming desired list.
-            if let p = appGainPtr {
-                for (i, ex) in realized.enumerated() {
-                    guard let match = capped.first(where: { $0.bundleID == ex.bundleID })
-                    else { continue }
-                    (p + i).pointee = match.gainLinear
-                    realized[i].gainLinear = match.gainLinear
-                }
+            for (i, ex) in realized.enumerated() where i < RenderChain.appSlots {
+                guard let match = capped.first(where: { $0.bundleID == ex.bundleID })
+                else { continue }
+                controls.appGains[i] = match.gainLinear
+                realized[i].gainLinear = match.gainLinear
             }
             return
         }
@@ -920,7 +1015,17 @@ final class AudioEngine {
 
     /// Export the active band set + preamp as EqualizerAPO ParametricEQ text.
     func exportEqualizerAPOText() -> String {
-        var lines = [String(format: "Preamp: %.1f dB", preamp)]
+        var lines: [String] = []
+        if let referenceRate {
+            lines.append(AutoEQParser.referenceRatePrefix + String(format: " %.0f Hz", referenceRate))
+            lines.append("# Other programs reproduce this curve exactly only at that rate.")
+        } else {
+            lines.append(AutoEQParser.referenceRatePrefix + " native")
+        }
+        // The adaptive trim depends on the music; the calculated preamp is
+        // the fixed setting that comes closest.
+        let exported = headroomMode == .adaptive ? automaticPreamp : preamp
+        lines.append(String(format: "Preamp: %.1f dB", exported))
         var n = 1
         for b in activeBands where b.enabled {
             let code: String? = switch b.filterType {
@@ -947,19 +1052,21 @@ final class AudioEngine {
         // so every path is covered before FIR design.
         let clean = nodes.map(GraphicEQNode.sanitized)
         graphicEQNodes = (clean?.isEmpty ?? true) ? nil : clean
-        if isRunning { restart() }
+        firStageChanged()
         scheduleSave()
     }
 
-    /// Load an impulse response audio file (resampled to the engine rate).
+    /// Load an impulse response audio file (converted to the engine rate when
+    /// the engine starts, and again whenever that rate changes).
     func loadImpulseResponse(url: URL) {
         do {
-            let rate = biquad?.sampleRate ?? FrequencyResponse.sampleRate
-            let irs = try IRLoader.load(url: url, targetSampleRate: rate)
-            impulseResponse = irs
+            let ir = try IRLoader.load(url: url)
+            impulseResponse = ir
+            convertedIR = nil
             impulseResponseName = url.lastPathComponent
-            EngineLog.log("Loaded IR '\(url.lastPathComponent)' (\(irs[0].count) taps)")
-            if isRunning { restart() }
+            EngineLog.log(String(format: "Loaded IR '%@' (%d samples at %.0f Hz)",
+                                 url.lastPathComponent, ir.channels[0].count, ir.sampleRate))
+            firStageChanged()
         } catch {
             errorMessage = "IR load failed: \(error.localizedDescription)"
             EngineLog.log("IR load failed: \(error)")
@@ -968,8 +1075,14 @@ final class AudioEngine {
 
     func clearImpulseResponse() {
         impulseResponse = nil
+        convertedIR = nil
         impulseResponseName = nil
-        if isRunning { restart() }
+        firStageChanged()
+    }
+
+    /// While stopped, the FIR stage's gain is unknown until the next start.
+    private func firStageChanged() {
+        if isRunning { restart() } else { firMagnitude = nil; updateHeadroom() }
     }
 
     /// Debounced persistence so a crash never loses more than ~1 s of edits.
@@ -983,21 +1096,52 @@ final class AudioEngine {
 
     func applyPreset(_ preset: EQPreset) {
         guard !preset.bands.isEmpty else { return }
-        // Presets can come from imported files, the AutoEQ browser, or
-        // persisted JSON — sanitize before anything reaches coefficient math.
-        let newBands = EQBand.sanitized(preset.bands)
-        let countChanged = newBands.count != bands.count
-            || (channelMode != .linked && newBands.count != bandsB.count)
-        bands = newBands
-        bandsB = newBands
-        if let p = preset.preamp, p.isFinite {
-            autoPreamp = false
-            setPreamp(min(max(p, -24), 24))
-        }
+        let oldCounts = (bands.count, bandsB.count)
+        adopt(preset)
+        let countChanged = bands.count != oldCounts.0
+            || (channelMode != .linked && bandsB.count != oldCounts.1)
         bandStructureChanged(countChanged: countChanged)
     }
 
+    /// Take over a preset's settings without touching the running engine.
+    private func adopt(_ preset: EQPreset) {
+        // Presets can come from imported files, the AutoEQ browser, or
+        // persisted JSON — sanitize before anything reaches coefficient math.
+        selectedPresetID = preset.id
+        let newBands = EQBand.sanitized(preset.bands)
+        bands = newBands
+        bandsB = newBands
+        referenceRate = preset.referenceRate
+        if let reference = preset.reference, preset.referenceRate == nil {
+            EngineLog.log("Preset '\(preset.name)' has an unknown reference rate "
+                + "(\(reference.sampleRate) Hz, version \(reference.version)); using native design")
+        }
+        if let p = preset.preamp, p.isFinite {
+            if headroomMode != .manual { switchHeadroom(to: .manual) }
+            preamp = min(max(p, -24), 24)
+        }
+        resetTrim()     // it was found with the previous curve
+    }
+
+    /// The current curve was saved as this preset.
+    func markSaved(as preset: EQPreset) {
+        selectedPresetID = preset.id
+        saveState()
+    }
+
+    /// At launch. Earlier versions saved only the curve, not which preset it
+    /// came from.
+    func restoreSelectedPreset(from presets: [EQPreset]) {
+        let saved = UserDefaults.standard.string(forKey: "paraeq.selectedPreset")
+        let preset = presets.first {
+            if let saved { return $0.id == saved }
+            return EQBand.sanitized($0.bands) == bands && $0.referenceRate == referenceRate
+        }
+        selectedPresetID = (preset ?? .flat).id
+    }
+
     func setLayout(_ layout: BandLayout) {
+        selectedPresetID = EQPreset.flat.id
         let countChanged = layout.frequencies.count != bands.count
             || layout.frequencies.count != bandsB.count
         bands = makeDefaultBands(layout)
@@ -1031,22 +1175,67 @@ final class AudioEngine {
 
     func setVolume(_ v: Float) {
         volume = v
-        volumePtr?.pointee = v
+        controls.volume = Double(v)
         scheduleSave()
     }
+
+    private static func linear(dB: Float) -> Double { pow(10, Double(dB) / 20) }
 
     func setPreamp(_ dB: Float) {
         preamp = dB
-        preampLinearPtr?.pointee = powf(10.0, dB / 20.0)
+        controls.preamp = Self.linear(dB: dB)
+        refreshComparisonSettings()
         recordEditState()
         scheduleSave()
     }
 
-    func setAutoPreamp(_ on: Bool) {
-        autoPreamp = on
-        if on { computeAutoPreamp() }
+    func setHeadroomMode(_ mode: HeadroomMode) {
+        guard mode != headroomMode else { return }
+        switchHeadroom(to: mode)
+        updateHeadroom()
         recordEditState()
         scheduleSave()
+    }
+
+    private func switchHeadroom(to mode: HeadroomMode) {
+        // Manual starts from the level that was playing.
+        if headroomMode == .adaptive, mode == .manual {
+            preamp = Float(20 * log10(heldTrim))
+        }
+        headroomMode = mode
+        resetTrim()
+    }
+
+    func setHeadroomMargin(_ dB: Float) {
+        headroomMargin = min(max(dB, Self.marginRange.lowerBound), Self.marginRange.upperBound)
+        updateHeadroom()
+        scheduleSave()
+    }
+
+    /// The limiter's delay line comes or goes, so the chain is rebuilt.
+    func setOutputProtection(_ protection: OutputProtection) {
+        guard protection != outputProtection else { return }
+        outputProtection = protection
+        if isRunning { restart() } else { updateHeadroom() }    // adaptive follows the ceiling
+        scheduleSave()
+    }
+
+    func setTruePeakCeiling(_ dB: Float) {
+        let range = TruePeakLimiter.ceilingRange
+        truePeakCeilingDB = min(max(dB, range.lowerBound), range.upperBound)
+        controls.truePeakCeiling = Self.linear(dB: truePeakCeilingDB)
+        updateHeadroom()
+        scheduleSave()
+    }
+
+    var latencyMs: Double { Double(latency) / sampleRate * 1000 }
+
+    /// Adaptive headroom: forget the peaks so far and return to full level.
+    func resetTrim() {
+        heldTrim = 1
+        controls.trim = 1
+        controls.trimResets += 1
+        refreshComparisonSettings()
     }
 
     func setShowSpectrum(_ on: Bool) {
@@ -1058,16 +1247,31 @@ final class AudioEngine {
         scheduleSave()
     }
 
-    /// Compute preamp reduction so EQ peak boost stays at 0 dB
-    /// (worst case across both channel band sets).
-    func computeAutoPreamp() {
-        var peakDB = FrequencyResponse.peakGainDB(for: bands)
-        if channelMode != .linked {
-            peakDB = max(peakDB, FrequencyResponse.peakGainDB(for: bandsB))
+    /// The preamp that keeps a sine at any frequency at or below full scale,
+    /// less the margin.
+    private var automaticPreamp: Float { automaticPreamp(peakGainDB: peakGainDB) }
+
+    private func automaticPreamp(peakGainDB: Double) -> Float {
+        min(0, -(Float(peakGainDB) + headroomMargin))
+    }
+
+    /// Re-estimate the chain's gain and apply the headroom policy. Call after
+    /// any change to the response, the rate or the policy.
+    private func updateHeadroom() {
+        peakGainDB = Headroom.peakGainDB(bands: bands, bandsB: bandsB, channelMode: channelMode,
+                                         crossfeed: crossfeedMode, fir: firMagnitude, design: design)
+        switch headroomMode {
+        case .manual: break
+        case .auto: preamp = automaticPreamp
+        case .adaptive: preamp = 0
         }
-        let newPreamp = peakDB > 0 ? -peakDB : Float(0)
-        preamp = newPreamp
-        preampLinearPtr?.pointee = powf(10.0, newPreamp / 20.0)
+        var new = controls
+        new.preamp = Self.linear(dB: preamp)
+        new.adaptiveCeiling = headroomMode == .adaptive
+            ? (outputProtection == .truePeak ? controls.truePeakCeiling : Limiter.defaultCeiling)
+                * Self.linear(dB: -headroomMargin) : 0
+        if new != controls { controls = new }
+        refreshComparisonSettings()
     }
 
     // MARK: - Persistence
@@ -1084,13 +1288,20 @@ final class AudioEngine {
         } else {
             UserDefaults.standard.removeObject(forKey: "paraeq.graphicEQ")
         }
+        UserDefaults.standard.set(selectedPresetID, forKey: "paraeq.selectedPreset")
         UserDefaults.standard.set(channelMode.rawValue, forKey: "paraeq.channelMode")
         UserDefaults.standard.set(crossfeedMode.rawValue, forKey: "paraeq.crossfeed")
         UserDefaults.standard.set(balance, forKey: "paraeq.balance")
         UserDefaults.standard.set(volume, forKey: "paraeq.volume")
-        UserDefaults.standard.set(autoPreamp, forKey: "paraeq.autoPreamp")
+        UserDefaults.standard.set(headroomMode.rawValue, forKey: "paraeq.headroomMode")
+        // Versions up to 2.3 read this one.
+        UserDefaults.standard.set(headroomMode != .manual, forKey: "paraeq.autoPreamp")
+        UserDefaults.standard.set(headroomMargin, forKey: "paraeq.headroomMargin")
+        UserDefaults.standard.set(outputProtection.rawValue, forKey: "paraeq.outputProtection")
+        UserDefaults.standard.set(truePeakCeilingDB, forKey: "paraeq.truePeakCeiling")
+        UserDefaults.standard.set(referenceRate ?? 0, forKey: "paraeq.referenceRate")
         UserDefaults.standard.set(showSpectrum, forKey: "paraeq.showSpectrum")
-        if !autoPreamp { UserDefaults.standard.set(preamp, forKey: "paraeq.preamp") }
+        if headroomMode == .manual { UserDefaults.standard.set(preamp, forKey: "paraeq.preamp") }
         UserDefaults.standard.set(selectedOutput?.uid ?? "", forKey: "paraeq.outputUID")
     }
 
@@ -1109,39 +1320,102 @@ final class AudioEngine {
         if let raw = UserDefaults.standard.string(forKey: "paraeq.crossfeed"),
            let mode = CrossfeedMode(rawValue: raw) { crossfeedMode = mode }
         balance = UserDefaults.standard.float(forKey: "paraeq.balance")
-        let v = UserDefaults.standard.float(forKey: "paraeq.volume")
-        if v > 0 { volume = v }
-        if UserDefaults.standard.object(forKey: "paraeq.autoPreamp") != nil {
-            autoPreamp = UserDefaults.standard.bool(forKey: "paraeq.autoPreamp")
+        if let v = UserDefaults.standard.object(forKey: "paraeq.volume") as? Float, v >= 0 { volume = v }
+        headroomMode = Self.savedHeadroomMode(
+            mode: UserDefaults.standard.string(forKey: "paraeq.headroomMode"),
+            autoPreamp: UserDefaults.standard.object(forKey: "paraeq.autoPreamp") as? Bool)
+        let margin = UserDefaults.standard.float(forKey: "paraeq.headroomMargin")
+        if Self.marginRange.contains(margin) { headroomMargin = margin }
+        // Settings from 2.3 have no protection or filter design. Whoever set
+        // something up there keeps its sound; the defaults are for new curves.
+        let upgrading = UserDefaults.standard.data(forKey: "paraeq.bands") != nil
+        if let raw = UserDefaults.standard.string(forKey: "paraeq.outputProtection") {
+            outputProtection = OutputProtection(rawValue: raw) ?? .limiter
+        } else if upgrading {
+            outputProtection = .limiter
+        }
+        if let ceiling = UserDefaults.standard.object(forKey: "paraeq.truePeakCeiling") as? Float,
+           TruePeakLimiter.ceilingRange.contains(ceiling) { truePeakCeilingDB = ceiling }
+        if let rate = UserDefaults.standard.object(forKey: "paraeq.referenceRate") as? Double {
+            referenceRate = ReferenceRateInfo(sampleRate: rate).usableRate    // 0 = native
+        } else if upgrading, bands != EQPreset.flat.bands || bandsB != EQPreset.flat.bands {
+            referenceRate = nil
         }
         if UserDefaults.standard.object(forKey: "paraeq.showSpectrum") != nil {
             showSpectrum = UserDefaults.standard.bool(forKey: "paraeq.showSpectrum")
         }
-        if !autoPreamp {
+        if headroomMode == .manual {
             preamp = UserDefaults.standard.float(forKey: "paraeq.preamp")
         }
         if let uid = UserDefaults.standard.string(forKey: "paraeq.outputUID"), !uid.isEmpty {
             selectedOutput = AudioDeviceManager.outputDevices().first { $0.uid == uid }
         }
+        updateHeadroom()
+    }
+
+    /// Settings from before headroom modes only have the auto-preamp switch.
+    /// Whichever version ran last decides between manual and not.
+    static func savedHeadroomMode(mode: String?, autoPreamp: Bool?) -> HeadroomMode {
+        let saved = mode.flatMap(HeadroomMode.init)
+        guard let autoPreamp else { return saved ?? .auto }
+        if !autoPreamp { return .manual }
+        return saved == .adaptive ? .adaptive : .auto
     }
 
     // MARK: - Peak meter polling
+
+    /// Called by each view hosting the UI when it appears on or leaves the
+    /// screen. Main thread only.
+    func setHost(_ id: ObjectIdentifier, visible: Bool) {
+        switch visibleHosts.set(id, visible: visible) {
+        case .firstShown: publishMeters()   // don't wait for the next tick
+        case .lastHidden: clearMeterDisplay()
+        case nil: break
+        }
+    }
+
+    /// One meter tick: levels always advance (the status log needs them), the
+    /// display only while someone can see it.
+    func updateMeters(_ levels: RenderChain.Levels) {
+        peakMeter.update(rawL: levels.peakL, rawR: levels.peakR)
+        gainMeter.update(levels)
+        if !visibleHosts.isEmpty { publishMeters() }
+    }
+
+    private func publishMeters() {
+        peakL = peakMeter.left
+        peakR = peakMeter.right
+        if gainReading != gainMeter.reading { gainReading = gainMeter.reading }
+        if showSpectrum, let tap = spectrumTap {
+            (spectrumPre, spectrumPost) = tap.analyze(frequencies: spectrumFreqs)
+        }
+    }
+
+    private func clearMeterDisplay() {
+        peakL = 0; peakR = 0
+        gainReading = GainMeter.Reading()
+        spectrumPre = []; spectrumPost = []
+        spectrumTap?.resetSmoothing()
+    }
 
     private func startMeterTimer() {
         meterTicks = 0
         // .common keeps meters/spectrum updating during menu tracking and
         // slider drags (.default-only timers pause in those run-loop modes).
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            guard let self, let lp = self.peakLPtr, let rp = self.peakRPtr else { return }
-            let rawL = lp.pointee; lp.pointee = 0
-            let rawR = rp.pointee; rp.pointee = 0
-            self.peakL = max(rawL, self.peakL * 0.85)
-            self.peakR = max(rawR, self.peakR * 0.85)
-            if self.showSpectrum, let tap = self.spectrumTap {
-                let (pre, post) = tap.analyze(frequencies: self.spectrumFreqs)
-                self.spectrumPre = pre
-                self.spectrumPost = post
+            guard let self, let ptr = self.levelsPtr else { return }
+            let levels = ptr.pointee
+            ptr.pointee = .init(trim: levels.trim)
+            // Until the first callback there is no trim to remember.
+            if self.headroomMode == .adaptive,
+               (self.ioCtx?.takeUnretainedValue().callbackCount ?? 0) > 0 {
+                self.heldTrim = Double(levels.trim)
             }
+            self.updateMeters(levels)
+            if let c = self.activeComparison, case let new = c.reading, new != self.comparisonReading {
+                self.comparisonReading = new
+            }
+            self.ioCtx?.takeUnretainedValue().chain.releaseFinishedComparisons()
             self.meterTicks += 1
             // Callbacks flowing again → future stalls get a fresh watchdog retry.
             if self.watchdogRetried, let ctx = self.ioCtx?.takeUnretainedValue(),
@@ -1149,9 +1423,20 @@ final class AudioEngine {
                 self.watchdogRetried = false
             }
             if self.meterTicks % 300 == 0, let ctx = self.ioCtx?.takeUnretainedValue() {
-                EngineLog.log(String(format: "status: callbacks=%llu peakL=%.3f peakR=%.3f apps=%d",
-                                     ctx.callbackCount, self.peakL, self.peakR,
-                                     self.appExceptions.count))
+                let gain = self.gainMeter.reading
+                var extra = ""
+                if self.outputProtection == .truePeak {
+                    extra += String(format: " tpIn=%.1f tpOut=%.1f", gain.truePeakInDB, gain.truePeakOutDB)
+                }
+                if let c = self.comparison {
+                    extra += String(format: " compare=%@ match=%.1f/%@", c.showingB ? "B" : "A",
+                                    self.comparisonReading.matchDB, "\(self.comparisonReading.phase)")
+                }
+                EngineLog.log(String(format: "status: callbacks=%llu peakL=%.3f peakR=%.3f apps=%d "
+                                     + "demand=%.1f limit=%.1f trim=%.1f clipped=%d%@",
+                                     ctx.callbackCount, self.peakMeter.left, self.peakMeter.right,
+                                     self.appExceptions.count, gain.demandDB, gain.limitingDB, gain.trimDB,
+                                     self.gainMeter.clippedSamples, extra))
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -1179,18 +1464,14 @@ final class AudioEngine {
         exceptionTapIDs = []
         exceptionTapUUIDs = []
         realized = []
-        if let p = appGainPtr { p.deallocate(); appGainPtr = nil }
         ioCtx?.release(); ioCtx = nil
         spectrumTap = nil
         biquad = nil
-        if let p = volumePtr { p.deallocate(); volumePtr = nil }
-        if let p = balancePtr { p.deallocate(); balancePtr = nil }
-        if let p = bypassPtr { p.deallocate(); bypassPtr = nil }
-        if let p = preampLinearPtr { p.deallocate(); preampLinearPtr = nil }
-        if let p = peakLPtr { p.deallocate(); peakLPtr = nil }
-        if let p = peakRPtr { p.deallocate(); peakRPtr = nil }
-        if let p = measurePtr { p.deallocate(); measurePtr = nil }
+        activeComparison = nil
+        latency = 0
+        if let p = levelsPtr { p.deallocate(); levelsPtr = nil }
         measureChannel = .off
+        controls.measure = 0
     }
 
     private func check(_ status: OSStatus) throws {
@@ -1200,6 +1481,7 @@ final class AudioEngine {
     enum EngineError: LocalizedError {
         case noAudioUnit
         case noOutputDevice
+        case unsupportedFormat
         case tapDenied(OSStatus)
         case osStatus(OSStatus)
 
@@ -1207,11 +1489,22 @@ final class AudioEngine {
             switch self {
             case .noAudioUnit: "Could not create EQ processor"
             case .noOutputDevice: "No output device available"
+            case .unsupportedFormat: "This output device uses an audio format ParaEQ does not support"
             case .tapDenied(let s):
                 "Could not tap system audio (error \(s)). Check System Settings → "
                 + "Privacy & Security → Screen & System Audio Recording."
             case .osStatus(let s): "Audio error \(s)"
             }
+        }
+    }
+}
+
+extension AudioEngine.ComparisonSource {
+    fileprivate var logName: String {
+        switch self {
+        case .current: "current EQ"
+        case .reference: "reference"
+        case .preset(let p): "preset '\(p.name)'"
         }
     }
 }

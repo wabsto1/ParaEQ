@@ -56,11 +56,11 @@ enum MinPhaseFIR {
 
     /// Design a minimum-phase FIR realizing the node curve.
     static func design(nodes: [GraphicEQNode], sampleRate: Double,
-                       taps: Int = 16384) -> [Float] {
+                       taps: Int = 16384) -> [Double] {
         let n = taps                    // FFT size (power of two)
         let logN = vDSP_Length(log2(Double(n)))
         guard let setup = vDSP_create_fftsetupD(logN, FFTRadix(kFFTRadix2)) else {
-            return [1] + [Float](repeating: 0, count: taps - 1)
+            return [1] + [Double](repeating: 0, count: taps - 1)
         }
         defer { vDSP_destroy_fftsetupD(setup) }
 
@@ -114,12 +114,12 @@ enum MinPhaseFIR {
         fft(FFTDirection(FFT_INVERSE))
         vDSP_vsmulD(real, 1, &scale, &real, 1, vDSP_Length(n))
 
-        var h = (0..<taps).map { Float(real[$0]) }
+        var h = real
         // Half-Hann window over the final quarter to kill truncation ripple
         let fadeStart = taps * 3 / 4
         for i in fadeStart..<taps {
             let t = Double(i - fadeStart) / Double(taps - fadeStart)
-            h[i] *= Float(0.5 * (1.0 + cos(.pi * t)))
+            h[i] *= 0.5 * (1.0 + cos(.pi * t))
         }
         return h
     }
@@ -127,196 +127,199 @@ enum MinPhaseFIR {
 
 // MARK: - Streaming partitioned FFT convolver
 //
-// Uniform-partition overlap-save with a fixed internal block of 512 samples;
-// variable callback sizes are absorbed by input/output FIFOs at the cost of
-// one block (~10.7 ms at 48 kHz) of latency. Stereo, shared or per-channel
-// impulse response. Realtime-safe process(): no allocation, no locks.
+// Overlap-save in Float64 with an internal block of 512 samples; any callback
+// size works, at the cost of one block (~10.7 ms at 48 kHz) of latency.
+// Stereo, shared or per-channel impulse response. Realtime-safe process():
+// no allocation, no locks.
+//
+// Cost grows with the number of partitions, so only the first 16,384 taps use
+// 512-sample blocks. The rest use 8192-sample blocks, which need 16 times
+// fewer multiplications. Those blocks have 8192 samples of slack before their
+// output is due, so the work is spread evenly over the small blocks between.
 
 final class FIRConvolver {
     static let blockSize = 512
-    private let block = FIRConvolver.blockSize
-    private let fftSize: Int             // 2 × block
-    private let logN: vDSP_Length
-    private let setup: FFTSetup
-    private let partitions: Int
+    private static let tailBlock = 8192
+    /// The tail's first output is due two of its blocks after its input.
+    private static let headTaps = 2 * tailBlock
+    private static let ticksPerTail = tailBlock / blockSize
 
-    // IR partition spectra per channel [channel][partition][fftSize re+im]
-    private var irReal: [[[Float]]]
-    private var irImag: [[[Float]]]
+    private let setup: FFTSetupD
+    private let heads: [PartitionBank]
+    private let tails: [PartitionBank]
+    private var position = 0    // samples into the current small block
+    private var tick = 0        // small blocks into the current tail block
 
-    // Per-channel streaming state
-    private final class ChannelState {
-        var histReal: [[Float]]           // ring of input spectra
-        var histImag: [[Float]]
-        var histIdx = 0
-        var inFIFO: [Float]
-        var inCount = 0
-        var outFIFO: [Float]
-        var outRead = 0
-        var outWrite = 0
-        var prevTail: [Float]             // last `block` input samples
-
-        init(partitions: Int, fftSize: Int, block: Int, capacity: Int) {
-            histReal = Array(repeating: [Float](repeating: 0, count: fftSize), count: partitions)
-            histImag = Array(repeating: [Float](repeating: 0, count: fftSize), count: partitions)
-            inFIFO = [Float](repeating: 0, count: capacity)
-            outFIFO = [Float](repeating: 0, count: capacity)
-            prevTail = [Float](repeating: 0, count: block)
-            // Prime with one block of silence (the FIFO latency)
-            outWrite = block
-        }
-    }
-    private var channels: [ChannelState] = []
-    private let fifoCapacity: Int
-
-    // Scratch (single block, reused)
-    private var scratchReal: [Float]
-    private var scratchImag: [Float]
-    private var accReal: [Float]
-    private var accImag: [Float]
-
-    var latency: Int { block }
+    var latency: Int { Self.blockSize }
 
     /// `irs`: one (mono, shared) or two (per-channel) impulse responses.
-    init?(impulseResponses irs: [[Float]], maxFrames: Int = 4096) {
-        guard let firstIR = irs.first, !firstIR.isEmpty else { return nil }
-        fftSize = block * 2
-        logN = vDSP_Length(log2(Double(fftSize)))
-        guard let s = vDSP_create_fftsetup(logN, FFTRadix(kFFTRadix2)) else { return nil }
-        setup = s
-        let irLen = min(irs.map(\.count).max()!, 131_072)
-        partitions = (irLen + block - 1) / block
-        fifoCapacity = maxFrames + 2 * block
-
-        // Precompute IR partition spectra
-        irReal = []
-        irImag = []
-        scratchReal = [Float](repeating: 0, count: fftSize)
-        scratchImag = [Float](repeating: 0, count: fftSize)
-        accReal = [Float](repeating: 0, count: fftSize)
-        accImag = [Float](repeating: 0, count: fftSize)
-
-        for ch in 0..<2 {
-            let ir = irs[min(ch, irs.count - 1)]
-            var chReal: [[Float]] = []
-            var chImag: [[Float]] = []
-            for p in 0..<partitions {
-                var re = [Float](repeating: 0, count: fftSize)
-                var im = [Float](repeating: 0, count: fftSize)
-                let start = p * block
-                let count = min(block, ir.count - start)
-                if count > 0 {
-                    for i in 0..<count { re[i] = ir[start + i] }
-                }
-                fftInPlace(&re, &im, FFTDirection(FFT_FORWARD))
-                chReal.append(re)
-                chImag.append(im)
+    init?(impulseResponses irs: [[Double]]) {
+        guard let firstIR = irs.first, !firstIR.isEmpty,
+              let setup = vDSP_create_fftsetupD(vDSP_Length(log2(Double(Self.tailBlock * 2))),
+                                                FFTRadix(kFFTRadix2)) else { return nil }
+        self.setup = setup
+        let length = irs.map(\.count).max()!
+        func banks(_ range: Range<Int>, block: Int) -> [PartitionBank] {
+            range.isEmpty ? [] : (0..<2).map {
+                PartitionBank(taps: irs[min($0, irs.count - 1)], range: range, block: block, setup: setup)
             }
-            irReal.append(chReal)
-            irImag.append(chImag)
         }
-        channels = [
-            ChannelState(partitions: partitions, fftSize: fftSize, block: block, capacity: fifoCapacity),
-            ChannelState(partitions: partitions, fftSize: fftSize, block: block, capacity: fifoCapacity),
-        ]
+        heads = banks(0..<min(length, Self.headTaps), block: Self.blockSize)
+        tails = banks(min(length, Self.headTaps)..<length, block: Self.tailBlock)
+    }
+
+    deinit { vDSP_destroy_fftsetupD(setup) }
+
+    /// Process planar stereo in place.
+    func process(l: UnsafeMutablePointer<Double>, r: UnsafeMutablePointer<Double>,
+                 frames: Int) {
+        var done = 0
+        while done < frames {
+            let n = min(frames - done, Self.blockSize - position)
+            exchange(heads[0], l + done, n)
+            exchange(heads[1], r + done, n)
+            position += n
+            done += n
+            if position == Self.blockSize {
+                position = 0
+                for ch in 0..<2 { finishBlock(ch) }
+                tick = (tick + 1) % Self.ticksPerTail
+            }
+        }
+    }
+
+    /// Queue `n` input samples and replace them with finished output.
+    private func exchange(_ head: PartitionBank, _ io: UnsafeMutablePointer<Double>, _ n: Int) {
+        (head.incoming + position).update(from: io, count: n)
+        io.update(from: head.output + position, count: n)
+    }
+
+    private func finishBlock(_ ch: Int) {
+        let head = heads[ch]
+        if !tails.isEmpty {
+            (tails[ch].incoming + tick * Self.blockSize).update(from: head.incoming, count: Self.blockSize)
+        }
+        head.pushInput()
+        head.accumulate(0..<head.partitions)
+        head.finishOutput()
+        guard !tails.isEmpty else { return }
+
+        let tail = tails[ch], ready = tail.output + tick * Self.blockSize
+        vDSP_vaddD(head.output, 1, ready, 1, head.output, 1, vDSP_Length(Self.blockSize))
+        // An even share of the previous tail block's work, then swap blocks.
+        tail.accumulate(tail.partitions * tick / Self.ticksPerTail
+                        ..< tail.partitions * (tick + 1) / Self.ticksPerTail)
+        if tick == Self.ticksPerTail - 1 {
+            tail.finishOutput()
+            tail.pushInput()
+        }
+    }
+}
+
+/// One channel of uniformly partitioned convolution at one block size. Spectra
+/// are `partitions` consecutive packed real FFTs of `block` bins, in flat
+/// buffers that vDSP can stream through: bin 0 holds DC in the real part and
+/// Nyquist in the imaginary part (vDSP's real-FFT layout).
+private final class PartitionBank {
+    let partitions: Int
+    private let block: Int
+    private let logN: vDSP_Length
+    private let setup: FFTSetupD
+    private let irReal, irImag, histReal, histImag: UnsafeMutablePointer<Double>
+    private let accReal, accImag, time: UnsafeMutablePointer<Double>
+    /// Previous block, then the block being filled.
+    private let input: UnsafeMutablePointer<Double>
+    private var newest = 0      // partition slot of the newest input spectrum
+    private var dc = 0.0, nyquist = 0.0
+
+    /// Where the caller writes the next `block` samples.
+    var incoming: UnsafeMutablePointer<Double> { input + block }
+    /// The last finished block.
+    let output: UnsafeMutablePointer<Double>
+
+    init(taps: [Double], range: Range<Int>, block: Int, setup: FFTSetupD) {
+        self.block = block
+        self.setup = setup
+        logN = vDSP_Length(log2(Double(block * 2)))
+        partitions = (range.count + block - 1) / block
+        func zeros(_ count: Int) -> UnsafeMutablePointer<Double> {
+            let p = UnsafeMutablePointer<Double>.allocate(capacity: count)
+            p.initialize(repeating: 0, count: count)
+            return p
+        }
+        let spectra = partitions * block
+        irReal = zeros(spectra); irImag = zeros(spectra)
+        histReal = zeros(spectra); histImag = zeros(spectra)
+        accReal = zeros(block); accImag = zeros(block)
+        time = zeros(block * 2)
+        input = zeros(block * 2)
+        output = zeros(block)
+
+        for p in 0..<partitions {
+            let start = range.lowerBound + p * block
+            for i in 0..<block {
+                time[i] = start + i < min(range.upperBound, taps.count) ? taps[start + i] : 0
+            }
+            forward(time, irReal + p * block, irImag + p * block)
+        }
+        // vDSP's forward real FFT scales by 2 (applied to both the IR and the
+        // input) and its inverse by the FFT size; undo all of it here.
+        var scale = 1 / Double(4 * block * 2)
+        vDSP_vsmulD(irReal, 1, &scale, irReal, 1, vDSP_Length(spectra))
+        vDSP_vsmulD(irImag, 1, &scale, irImag, 1, vDSP_Length(spectra))
     }
 
     deinit {
-        vDSP_destroy_fftsetup(setup)
-    }
-
-    private func fftInPlace(_ re: inout [Float], _ im: inout [Float], _ dir: FFTDirection) {
-        re.withUnsafeMutableBufferPointer { rp in
-            im.withUnsafeMutableBufferPointer { ip in
-                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
-                vDSP_fft_zip(setup, &split, 1, logN, dir)
-            }
+        for p in [irReal, irImag, histReal, histImag, accReal, accImag, time, input, output] {
+            p.deallocate()
         }
     }
 
-    /// Process planar stereo in place.
-    func process(l: UnsafeMutablePointer<Float>, r: UnsafeMutablePointer<Float>,
-                 frames: Int) {
-        processChannel(0, io: l, frames: frames)
-        processChannel(1, io: r, frames: frames)
+    /// Take the filled `incoming` block into the history.
+    func pushInput() {
+        newest = (newest + 1) % partitions
+        forward(input, histReal + newest * block, histImag + newest * block)
+        input.update(from: incoming, count: block)
     }
 
-    private func processChannel(_ ch: Int, io: UnsafeMutablePointer<Float>, frames: Int) {
-        let st = channels[ch]
-        var consumed = 0
-        while consumed < frames {
-            let chunk = min(frames - consumed, fifoCapacity - st.inCount)
-            for i in 0..<chunk { st.inFIFO[st.inCount + i] = io[consumed + i] }
-            st.inCount += chunk
-            consumed += chunk
-
-            // Process every complete block in the input FIFO
-            var offset = 0
-            while st.inCount - offset >= block {
-                convolveBlock(st, ch: ch, input: st.inFIFO, at: offset)
-                offset += block
-            }
-            if offset > 0 {
-                for i in 0..<(st.inCount - offset) { st.inFIFO[i] = st.inFIFO[offset + i] }
-                st.inCount -= offset
-            }
-        }
-        // Emit `frames` from the output FIFO (primed with one block of zeros)
-        for i in 0..<frames {
-            if st.outRead < st.outWrite {
-                io[i] = st.outFIFO[st.outRead % fifoCapacity]
-                st.outRead += 1
-            } else {
-                io[i] = 0   // underrun (startup only)
-            }
-        }
-        // Keep ring indices bounded
-        if st.outRead >= fifoCapacity && st.outWrite >= fifoCapacity {
-            st.outRead -= fifoCapacity
-            st.outWrite -= fifoCapacity
+    /// Add some partitions' share of the output. The packed bin 0 is two real
+    /// products rather than one complex one, so it is summed separately.
+    func accumulate(_ range: Range<Int>) {
+        var acc = DSPDoubleSplitComplex(realp: accReal, imagp: accImag)
+        for p in range {
+            let h = (newest >= p ? newest - p : newest - p + partitions) * block
+            let f = p * block
+            var hist = DSPDoubleSplitComplex(realp: histReal + h, imagp: histImag + h)
+            var ir = DSPDoubleSplitComplex(realp: irReal + f, imagp: irImag + f)
+            vDSP_zvmaD(&hist, 1, &ir, 1, &acc, 1, &acc, 1, vDSP_Length(block))
+            dc += histReal[h] * irReal[f]
+            nyquist += histImag[h] * irImag[f]
         }
     }
 
-    private func convolveBlock(_ st: ChannelState, ch: Int,
-                               input: [Float], at offset: Int) {
-        // Overlap-save frame: [previous block | current block]
-        for i in 0..<block {
-            scratchReal[i] = st.prevTail[i]
-            scratchReal[block + i] = input[offset + i]
-            st.prevTail[i] = input[offset + i]
+    /// Turn the accumulated spectrum into `output` and start a new one.
+    func finishOutput() {
+        accReal[0] = dc
+        accImag[0] = nyquist
+        var acc = DSPDoubleSplitComplex(realp: accReal, imagp: accImag)
+        vDSP_fft_zripD(setup, &acc, 1, logN, FFTDirection(FFT_INVERSE))
+        time.withMemoryRebound(to: DSPDoubleComplex.self, capacity: block) {
+            vDSP_ztocD(&acc, 1, $0, 2, vDSP_Length(block))
         }
-        for i in 0..<fftSize { scratchImag[i] = 0 }
-        fftInPlace(&scratchReal, &scratchImag, FFTDirection(FFT_FORWARD))
+        output.update(from: time + block, count: block)   // the valid half
+        vDSP_vclrD(accReal, 1, vDSP_Length(block))
+        vDSP_vclrD(accImag, 1, vDSP_Length(block))
+        dc = 0
+        nyquist = 0
+    }
 
-        // Store spectrum in history ring (element-wise: array assignment
-        // would trigger COW allocation on the audio thread)
-        st.histIdx = (st.histIdx + 1) % partitions
-        for i in 0..<fftSize {
-            st.histReal[st.histIdx][i] = scratchReal[i]
-            st.histImag[st.histIdx][i] = scratchImag[i]
+    /// Packed real FFT of `block * 2` samples.
+    private func forward(_ x: UnsafePointer<Double>, _ re: UnsafeMutablePointer<Double>,
+                         _ im: UnsafeMutablePointer<Double>) {
+        var split = DSPDoubleSplitComplex(realp: re, imagp: im)
+        x.withMemoryRebound(to: DSPDoubleComplex.self, capacity: block) {
+            vDSP_ctozD($0, 2, &split, 1, vDSP_Length(block))
         }
-
-        // Accumulate partitions × history
-        for i in 0..<fftSize { accReal[i] = 0; accImag[i] = 0 }
-        for p in 0..<partitions {
-            let hIdx = (st.histIdx - p + partitions * 2) % partitions
-            let hr = st.histReal[hIdx]
-            let hi = st.histImag[hIdx]
-            let fr = irReal[ch][p]
-            let fi = irImag[ch][p]
-            for i in 0..<fftSize {
-                accReal[i] += hr[i] * fr[i] - hi[i] * fi[i]
-                accImag[i] += hr[i] * fi[i] + hi[i] * fr[i]
-            }
-        }
-
-        fftInPlace(&accReal, &accImag, FFTDirection(FFT_INVERSE))
-        // vDSP complex FFT round trip scales by fftSize
-        let scale = 1.0 / Float(fftSize)
-        // Overlap-save: second half is valid output
-        for i in 0..<block {
-            st.outFIFO[st.outWrite % fifoCapacity] = accReal[block + i] * scale
-            st.outWrite += 1
-        }
+        vDSP_fft_zripD(setup, &split, 1, logN, FFTDirection(FFT_FORWARD))
     }
 }

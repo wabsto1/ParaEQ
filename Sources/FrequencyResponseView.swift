@@ -7,6 +7,8 @@ struct FrequencyResponseView: View {
     @Binding var bands: [EQBand]
     /// Band highlighted for keyboard editing; set by clicks/drags here.
     @Binding var selectedBand: Int?
+    /// The rate and reference rate the engine designs the filters for.
+    var design = FilterDesign()
     /// Half-range of the gain axis (±6/12/18/24 dB).
     var dbSpan: Double = 24
     /// Engine whose live spectrum the overlay shows; only SpectrumCanvas's
@@ -33,7 +35,7 @@ struct FrequencyResponseView: View {
                 if let engine {
                     SpectrumCanvas(engine: engine, plotRect: plotRect)
                 }
-                CurvesCanvas(bands: bands, selectedBand: selectedBand,
+                CurvesCanvas(bands: bands, design: design, selectedBand: selectedBand,
                              dbSpan: dbSpan, plotRect: plotRect)
                     .equatable()
             }
@@ -80,7 +82,7 @@ struct FrequencyResponseView: View {
     }
 
     private func combinedDB(at freq: Double) -> Double {
-        bands.reduce(0.0) { $0 + FrequencyResponse.magnitudeDB(for: $1, atFrequency: freq) }
+        FrequencyResponse.magnitudeDB(for: bands, atFrequency: freq, design: design)
     }
 
     private func xToFreq(_ x: CGFloat, in rect: CGRect) -> Double {
@@ -205,11 +207,12 @@ private struct SpectrumCanvas: View {
     }
 }
 
-// MARK: - Curve layer (biquad-cascade math; redraws only on band/selection/span
+// MARK: - Curve layer (biquad-cascade math; redraws only on band/design/selection/span
 // changes — Equatable so 30 fps spectrum ticks skip it entirely)
 
 private struct CurvesCanvas: View, Equatable {
     let bands: [EQBand]
+    let design: FilterDesign
     let selectedBand: Int?
     let dbSpan: Double
     let plotRect: CGRect
@@ -217,7 +220,7 @@ private struct CurvesCanvas: View, Equatable {
     var body: some View {
         Canvas { context, _ in
             let pointCount = max(2, Int(plotRect.width))
-            let combined = FrequencyResponse.responseCurve(for: bands, pointCount: pointCount)
+            let combined = FrequencyResponse.responseCurve(for: bands, pointCount: pointCount, design: design)
             drawBandCurves(context: context, pointCount: pointCount)
             drawCombinedCurve(context: context, combined: combined)
             drawBandDots(context: context, combined: combined, pointCount: pointCount)
@@ -227,7 +230,7 @@ private struct CurvesCanvas: View, Equatable {
     private func drawBandCurves(context: GraphicsContext, pointCount: Int) {
         for band in bands {
             guard band.enabled else { continue }
-            let curve = FrequencyResponse.bandCurve(for: band, pointCount: pointCount)
+            let curve = FrequencyResponse.responseCurve(for: [band], pointCount: pointCount, design: design)
             let path = curvePath(curve)
             context.stroke(path, with: .color(.accentColor.opacity(0.25)), lineWidth: 1)
         }

@@ -138,7 +138,7 @@ final class SpectrumTapTests: XCTestCase {
         }
         l.withUnsafeBufferPointer { buf in
             tap.writePre(l: buf.baseAddress!, r: buf.baseAddress!, frames: frames)
-            tap.writePost(l: buf.baseAddress!, r: buf.baseAddress!, frames: frames)
+            tap.writePost(l: l.map(Double.init), r: l.map(Double.init), frames: frames)
         }
         let freqs = FrequencyResponse.logFrequencies(count: 120)
         let (pre, post) = tap.analyze(frequencies: freqs)
@@ -228,5 +228,23 @@ final class BalanceEntryTests: XCTestCase {
                            (abs(b * 100).rounded()) / 100 * (b < 0 ? -1 : 1),
                            accuracy: 1e-6)
         }
+    }
+}
+
+final class BandOrderTests: XCTestCase {
+    func testLowestFrequencyFirst() {
+        let bands = [3000, 100, 8000, 100, 20].map { Profiles.band($0, 3, 1.41) }
+        XCTAssertEqual(BandOrder.byFrequency(bands), [4, 1, 3, 0, 2], "equal ones keep their order")
+        XCTAssertEqual(BandOrder.byFrequency([]), [])
+    }
+
+    func testTellsEditsFromLoadedPresets() {
+        let bands = Profiles.headphone
+        var edited = bands
+        edited[2].frequency *= 2
+        XCTAssertTrue(BandOrder.isSingleEdit(from: bands, to: edited))
+        XCTAssertFalse(BandOrder.isSingleEdit(from: bands, to: bands))
+        XCTAssertFalse(BandOrder.isSingleEdit(from: bands, to: bands.reversed()))
+        XCTAssertFalse(BandOrder.isSingleEdit(from: bands, to: Array(bands.dropLast())))
     }
 }

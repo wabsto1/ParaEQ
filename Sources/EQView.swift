@@ -8,9 +8,13 @@ struct EQView: View {
     /// true when hosted in the resizable pop-out window rather than the
     /// menu-bar panel (flexible layout, no pop-out button).
     var inWindow = false
-    @State private var presetManager = PresetManager()
+    /// Shared by all windows: each save writes the whole list.
+    let presetManager: PresetManager
     @State private var hintState = HintState()
     @State private var selectedBand: Int?
+    /// Band indices in the order the list shows them.
+    @State private var bandOrder: [Int] = []
+    @State private var resort: Task<Void, Never>?
     @State private var keyMonitor: Any?
     @State private var hostWindow: NSWindow?
     @Environment(\.openWindow) private var openWindow
@@ -57,6 +61,7 @@ struct EQView: View {
                     set: { engine.activeBands = $0 }
                 ),
                 selectedBand: $selectedBand,
+                design: engine.design,
                 dbSpan: effectiveGraphSpan,
                 engine: engine,
                 flexibleHeight: inWindow
@@ -71,11 +76,10 @@ struct EQView: View {
             footerSection
         }
         .environment(hintState)
-        .background(WindowAccessor { hostWindow = $0 })
+        .background(WindowAccessor(
+            onWindow: { hostWindow = $0 },
+            onVisibility: { engine.setHost($0, visible: $1) }))
         .onAppear {
-            engine.presetLookup = { [weak presetManager] id in
-                presetManager?.allPresets.first { $0.id == id }
-            }
             registerHotkeys()
             installKeyMonitor()
             outputDevices = AudioDeviceManager.outputDevices()
@@ -87,11 +91,16 @@ struct EQView: View {
         .onChange(of: presetManager.customPresets.count) { _, _ in
             registerHotkeys()
         }
-        .onChange(of: engine.activeBands.count) { _, _ in
-            selectedBand = nil
+        .onChange(of: engine.activeBands.count) { oldCount, _ in
+            // An index past the old bands is the one just added.
+            if let i = selectedBand, i < oldCount { selectedBand = nil }
         }
-        .onChange(of: engine.activeBands, initial: true) { _, newBands in
-            peakAbsDB = FrequencyResponse.peakAbsGainDB(for: newBands)
+        .onChange(of: engine.activeBands, initial: true) { oldBands, newBands in
+            sortBandList(afterEdit: BandOrder.isSingleEdit(from: oldBands, to: newBands))
+            peakAbsDB = FrequencyResponse.peakAbsGainDB(for: newBands, design: engine.design)
+        }
+        .onChange(of: engine.design) { _, newDesign in
+            peakAbsDB = FrequencyResponse.peakAbsGainDB(for: engine.activeBands, design: newDesign)
         }
         .onChange(of: engine.deviceListGeneration) { _, _ in
             outputDevices = AudioDeviceManager.outputDevices()
@@ -194,7 +203,7 @@ struct EQView: View {
         if key == "z", mods == .command { engine.undoEdit(); return true }
         if key == "z", mods == [.command, .shift] { engine.redoEdit(); return true }
         if key == "b", mods == .command, engine.isRunning {
-            engine.setBypassed(!engine.bypassed)
+            engine.toggleAB()
             return true
         }
         switch event.keyCode {
@@ -214,12 +223,12 @@ struct EQView: View {
     }
 
     private func cycleSelection(backward: Bool) {
-        let count = engine.activeBands.count
-        guard count > 0 else { return }
-        if let current = selectedBand {
-            selectedBand = ((current + (backward ? -1 : 1)) + count) % count
+        let order = shownBandOrder
+        guard !order.isEmpty else { return }
+        if let current = selectedBand.flatMap({ order.firstIndex(of: $0) }) {
+            selectedBand = order[(current + (backward ? -1 : 1) + order.count) % order.count]
         } else {
-            selectedBand = backward ? count - 1 : 0
+            selectedBand = backward ? order.last : order.first
         }
     }
 
@@ -264,14 +273,25 @@ struct EQView: View {
             Spacer()
             if engine.isRunning {
                 Button {
-                    engine.setBypassed(!engine.bypassed)
+                    engine.toggleAB()
                 } label: {
-                    Text(engine.bypassed ? "Bypassed" : "A/B")
+                    Text(engine.comparison.map { $0.showingB ? "Side B" : "Side A" }
+                         ?? (engine.bypassed ? "Bypassed" : "A/B"))
                         .frame(width: 62)
                 }
-                .tint(engine.bypassed ? .orange : nil)
+                .tint(engine.bypassed || engine.comparison != nil ? .orange : nil)
                 .buttonStyle(.bordered)
-                .helpHint("Toggle EQ bypass for A/B comparison")
+                .helpHint(engine.comparison == nil
+                    ? "A/B: skip the preamp, EQ, FIR and crossfeed. Volume, balance and output protection stay on, so levels can differ (⌘B)"
+                    : "Switch between the two sides being compared (⌘B)")
+                Button {
+                    openWindow(id: "comparison")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Image(systemName: "square.split.2x1")
+                }
+                .buttonStyle(.borderless)
+                .helpHint("Compare two presets, or a preset with no EQ, at matched loudness")
             }
             Button(engine.isRunning ? "Stop" : "Start") {
                 if engine.isRunning { engine.stop(rememberOff: true) } else { engine.start() }
@@ -375,14 +395,17 @@ struct EQView: View {
             }
             HStack {
                 Text("Pre").frame(width: 50, alignment: .leading)
-                Toggle("Auto", isOn: Binding(
-                    get: { engine.autoPreamp },
-                    set: { engine.setAutoPreamp($0) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.caption)
-                .helpHint("Auto-preamp lowers gain to exactly offset your largest EQ boost, preventing clipping")
-                if engine.autoPreamp {
+                Picker("", selection: Binding(
+                    get: { engine.headroomMode },
+                    set: { engine.setHeadroomMode($0) }
+                )) {
+                    ForEach(HeadroomMode.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .helpHint("Headroom for boosts. Auto: fixed preamp offsetting the largest boost. Adaptive: full level, lowered only when the music needs it. Manual: your own setting")
+                if engine.headroomMode != .manual {
                     Spacer()
                 } else {
                     Slider(value: Binding(
@@ -390,10 +413,33 @@ struct EQView: View {
                         set: { engine.setPreamp(Float($0)) }
                     ), in: -24...12, step: 0.5)
                 }
-                Text(String(format: "%+.1f dB", engine.preamp))
-                    .frame(width: 56, alignment: .trailing)
-                    .monospacedDigit()
-                    .font(.caption)
+                if let shortfall = engine.preampShortfallDB {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                        .helpHint(String(format: "Preamp is %.1f dB too high for this curve: loud music can ", shortfall)
+                            + (engine.outputProtection == .none ? "clip" : "trigger the limiter"))
+                }
+                Group {
+                    if engine.headroomMode == .adaptive {
+                        AdaptiveTrimView(engine: engine)
+                    } else {
+                        Text(String(format: "%+.1f dB", engine.preamp))
+                    }
+                }
+                .frame(width: 56, alignment: .trailing)
+                .monospacedDigit()
+                .font(.caption)
+                Button {
+                    showingHeadroom = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.borderless)
+                .helpHint("Headroom margin, output protection and filter design")
+                .popover(isPresented: $showingHeadroom) {
+                    HeadroomSettingsView(engine: engine)
+                }
             }
         }
         .padding(.horizontal)
@@ -420,8 +466,9 @@ struct EQView: View {
 
     // MARK: - Presets
 
-    @State private var selectedPresetID: String = "flat"
+    private var selectedPresetID: String { engine.selectedPresetID }
     @State private var showingSavePopover = false
+    @State private var showingHeadroom = false
     @State private var showingAutoEQPicker = false
     @State private var newPresetName = ""
 
@@ -429,7 +476,7 @@ struct EQView: View {
     private var presetEdited: Bool {
         guard let preset = presetManager.allPresets.first(where: { $0.id == selectedPresetID })
         else { return false }
-        return engine.bands != preset.bands
+        return engine.bands != preset.bands || engine.referenceRate != preset.referenceRate
     }
 
     private var isPinnedToCurrentDevice: Bool {
@@ -460,7 +507,14 @@ struct EQView: View {
     private var presetSection: some View {
         HStack {
             Text("Preset").frame(width: 50, alignment: .leading)
-            Picker("", selection: $selectedPresetID) {
+            Picker("", selection: Binding(
+                get: { selectedPresetID },
+                set: { newID in
+                    if let preset = presetManager.allPresets.first(where: { $0.id == newID }) {
+                        engine.applyPreset(preset)
+                    }
+                }
+            )) {
                 ForEach(EQPreset.builtIn) { p in
                     Text(p.name).tag(p.id)
                 }
@@ -472,11 +526,6 @@ struct EQView: View {
                 }
             }
             .labelsHidden()
-            .onChange(of: selectedPresetID) { _, newID in
-                if let preset = presetManager.allPresets.first(where: { $0.id == newID }) {
-                    engine.applyPreset(preset)
-                }
-            }
 
             if presetEdited {
                 Circle()
@@ -487,14 +536,16 @@ struct EQView: View {
 
             // Save button
             Button {
-                newPresetName = ""
+                newPresetName = presetManager.customPresets.first { $0.id == selectedPresetID }?.name ?? ""
                 showingSavePopover = true
             } label: {
                 Image(systemName: "square.and.arrow.down")
             }
             .buttonStyle(.borderless)
-            .helpHint("Save the current curve as a preset")
+            .helpHint("Save the current curve as a new preset, or update one of yours by keeping its name")
             .popover(isPresented: $showingSavePopover) {
+                let name = newPresetName.trimmingCharacters(in: .whitespaces)
+                let updates = presetManager.customPreset(named: name, selectedID: selectedPresetID) != nil
                 VStack(spacing: 8) {
                     Text("Save Preset").font(.headline)
                     TextField("Name", text: $newPresetName)
@@ -502,16 +553,15 @@ struct EQView: View {
                         .frame(width: 180)
                     HStack {
                         Button("Cancel") { showingSavePopover = false }
-                        Button("Save") {
-                            let name = newPresetName.trimmingCharacters(in: .whitespaces)
-                            guard !name.isEmpty else { return }
-                            let preampVal: Float? = engine.autoPreamp ? nil : engine.preamp
-                            presetManager.save(name: name, bands: engine.activeBands, preamp: preampVal)
-                            selectedPresetID = presetManager.customPresets.last!.id
+                        Button(updates ? "Update" : "Save") {
+                            let preampVal: Float? = engine.headroomMode == .manual ? engine.preamp : nil
+                            engine.markSaved(as: presetManager.save(
+                                name: name, bands: engine.activeBands, preamp: preampVal,
+                                referenceRate: engine.referenceRate, selectedID: selectedPresetID))
                             showingSavePopover = false
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(newPresetName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(name.isEmpty)
                     }
                 }
                 .padding()
@@ -546,9 +596,9 @@ struct EQView: View {
             .sheet(isPresented: $showingAutoEQPicker) {
                 AutoEQPickerView { name, parsed in
                     let preset = EQPreset(id: UUID().uuidString, name: name,
-                                          bands: parsed.bands, preamp: parsed.preamp)
+                                          bands: parsed.bands, preamp: parsed.preamp,
+                                          reference: parsed.referenceRate.map { ReferenceRateInfo(sampleRate: $0) })
                     presetManager.addImported(preset)
-                    selectedPresetID = preset.id
                     engine.applyPreset(preset)
                 }
             }
@@ -566,7 +616,6 @@ struct EQView: View {
             if let selected = presetManager.customPresets.first(where: { $0.id == selectedPresetID }) {
                 Button {
                     presetManager.delete(selected)
-                    selectedPresetID = "flat"
                     engine.applyPreset(.flat)
                 } label: {
                     Image(systemName: "trash")
@@ -615,10 +664,10 @@ struct EQView: View {
             id: UUID().uuidString,
             name: name,
             bands: parsed.bands,
-            preamp: parsed.preamp
+            preamp: parsed.preamp,
+            reference: parsed.referenceRate.map { ReferenceRateInfo(sampleRate: $0) }
         )
         presetManager.addImported(preset)
-        selectedPresetID = preset.id
         engine.applyPreset(preset)
     }
 
@@ -629,7 +678,6 @@ struct EQView: View {
         HotkeyManager.shared.onHotkey = { index in
             let all = presetManager.allPresets
             guard all.indices.contains(index) else { return }
-            selectedPresetID = all[index].id
             engine.applyPreset(all[index])
         }
     }
@@ -676,7 +724,6 @@ struct EQView: View {
                     ForEach(BandLayout.allCases) { layout in
                         Button(layout.name) {
                             engine.setLayout(layout)
-                            selectedPresetID = "flat"
                         }
                     }
                 }
@@ -696,29 +743,57 @@ struct EQView: View {
             .padding(.horizontal)
             .padding(.vertical, 4)
             Divider()
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(engine.activeBands.indices, id: \.self) { i in
-                        BandRow(
-                            index: i,
-                            band: bandBinding(i),
-                            isSelected: selectedBand == i,
-                            bandwidthOct: $bandwidthOct,
-                            onChange: { engine.applyBand(at: i) },
-                            onSelect: { selectedBand = i }
-                        )
-                        .contextMenu {
-                            Button("Remove Band", role: .destructive) {
-                                engine.removeBand(at: i)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        let order = shownBandOrder
+                        ForEach(Array(order.enumerated()), id: \.element) { position, i in
+                            BandRow(
+                                number: position + 1,
+                                band: bandBinding(i),
+                                isSelected: selectedBand == i,
+                                bandwidthOct: $bandwidthOct,
+                                onChange: { engine.applyBand(at: i) },
+                                onSelect: { selectedBand = i }
+                            )
+                            .contextMenu {
+                                Button("Remove Band", role: .destructive) {
+                                    engine.removeBand(at: i)
+                                }
+                                .disabled(engine.activeBands.count <= 1)
                             }
-                            .disabled(engine.activeBands.count <= 1)
-                        }
-                        if i < engine.activeBands.count - 1 {
-                            Divider().padding(.horizontal)
+                            if position < order.count - 1 {
+                                Divider().padding(.horizontal)
+                            }
                         }
                     }
                 }
+                .onChange(of: bandOrder) { _, _ in
+                    if let selectedBand { withAnimation { scroll.scrollTo(selectedBand) } }
+                }
             }
+        }
+    }
+
+    private var shownBandOrder: [Int] {
+        bandOrder.count == engine.activeBands.count
+            ? bandOrder : BandOrder.byFrequency(engine.activeBands)
+    }
+
+    /// While a band is being edited its row stays put, and moves to its new
+    /// place after a pause with the mouse button up.
+    private func sortBandList(afterEdit: Bool) {
+        resort?.cancel()
+        guard afterEdit else {
+            bandOrder = BandOrder.byFrequency(engine.activeBands)
+            return
+        }
+        resort = Task { @MainActor in
+            repeat {
+                try? await Task.sleep(for: .milliseconds(700))
+                if Task.isCancelled { return }
+            } while NSEvent.pressedMouseButtons != 0
+            withAnimation { bandOrder = BandOrder.byFrequency(engine.activeBands) }
         }
     }
 
@@ -747,10 +822,7 @@ struct EQView: View {
     private var footerSection: some View {
         HStack {
             Button("Reset") {
-                engine.bands = makeDefaultBands()
-                engine.bandsB = makeDefaultBands()
-                engine.applyAllBands()
-                selectedPresetID = "flat"
+                engine.applyPreset(.flat)
             }
             .helpHint("Reset all bands to a flat 10-band layout")
             Toggle("Start at Login", isOn: Binding(
@@ -793,26 +865,70 @@ struct EQView: View {
 // MARK: - Window accessor
 //
 // Captures the NSWindow hosting a SwiftUI view, so the keyboard monitor can
-// tell which EQView instance an event belongs to.
+// tell which EQView instance an event belongs to, and reports whether that
+// window can be seen, so meters and spectrum stop while nobody is looking.
 
 private struct WindowAccessor: NSViewRepresentable {
     var onWindow: (NSWindow?) -> Void
+    var onVisibility: (ObjectIdentifier, Bool) -> Void
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
+    func makeNSView(context: Context) -> HostTrackingView {
+        let view = HostTrackingView()
+        view.onVisibility = onVisibility
         DispatchQueue.main.async { [weak view] in onWindow(view?.window) }
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
+    func updateNSView(_ nsView: HostTrackingView, context: Context) {
         DispatchQueue.main.async { [weak nsView] in onWindow(nsView?.window) }
+    }
+
+    static func dismantleNSView(_ nsView: HostTrackingView, coordinator: ()) {
+        nsView.stopTracking()
+    }
+}
+
+/// Reports its window's occlusion state. `onDisappear` is not enough: it fires
+/// when the panel or window closes, but not on minimize, app hide, or when
+/// other windows cover this one (gotcha 19).
+private final class HostTrackingView: NSView {
+    var onVisibility: ((ObjectIdentifier, Bool) -> Void)?
+    private var observer: NSObjectProtocol?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeObserver()
+        if let window {
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window, queue: nil) { [weak self] _ in self?.report() }
+        }
+        // Async: this can run inside a SwiftUI update, which must not change
+        // observed engine state.
+        DispatchQueue.main.async { [weak self] in self?.report() }
+    }
+
+    func stopTracking() {
+        removeObserver()
+        onVisibility?(ObjectIdentifier(self), false)
+        onVisibility = nil
+    }
+
+    private func report() {
+        onVisibility?(ObjectIdentifier(self),
+                      window?.occlusionState.contains(.visible) ?? false)
+    }
+
+    private func removeObserver() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
     }
 }
 
 // MARK: - Band Row
 
 struct BandRow: View {
-    let index: Int
+    let number: Int
     @Binding var band: EQBand
     var isSelected = false
     @Binding var bandwidthOct: Bool
@@ -834,7 +950,7 @@ struct BandRow: View {
                         .onChange(of: band.enabled) { _, _ in onChange() }
                         .helpHint("Enable or bypass this band")
 
-                    Text("\(index + 1)")
+                    Text("\(number)")
                         .font(.caption.bold())
                         .frame(width: 18)
 

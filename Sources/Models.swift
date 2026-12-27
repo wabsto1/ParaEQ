@@ -117,11 +117,30 @@ extension EQBand {
 
 // MARK: - Preset
 
+/// Marks a preset whose bands describe the response at one particular sample
+/// rate. Saved presets without it are native-rate, as all were up to 2.3.
+struct ReferenceRateInfo: Codable, Equatable {
+    static let currentVersion = 1
+    var version = Self.currentVersion
+    var sampleRate: Double
+
+    /// nil when a later version of the app, or a broken file, asks for
+    /// something this one cannot do.
+    var usableRate: Double? {
+        version == Self.currentVersion && FilterDesign.supportedReferenceRates.contains(sampleRate)
+            ? sampleRate : nil
+    }
+}
+
 struct EQPreset: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var bands: [EQBand]
     var preamp: Float?
+    var reference: ReferenceRateInfo?
+
+    /// The rate to design for, or nil for native.
+    var referenceRate: Double? { reference?.usableRate }
 
     var isBuiltIn: Bool {
         Self.builtIn.contains { $0.id == id }
@@ -131,17 +150,19 @@ struct EQPreset: Codable, Identifiable, Equatable {
                                       loudness, podcast, electronic, rock,
                                       t5pHarman, t5pBassBoost]
 
-    static let flat = EQPreset(
-        id: "flat", name: "Flat",
-        bands: makeDefaultBands()
-    )
+    private static func builtIn(id: String, name: String, bands: [EQBand]) -> EQPreset {
+        EQPreset(id: id, name: name, bands: bands,
+                 reference: ReferenceRateInfo(sampleRate: FilterDesign.defaultReferenceRate))
+    }
+
+    static let flat = builtIn(id: "flat", name: "Flat", bands: makeDefaultBands())
 
     static let bassBoost: EQPreset = {
         var bands = makeDefaultBands()
         bands[0].gain = 6.0
         bands[1].gain = 4.5
         bands[2].gain = 2.0
-        return EQPreset(id: "bass-boost", name: "Bass Boost", bands: bands)
+        return builtIn(id: "bass-boost", name: "Bass Boost", bands: bands)
     }()
 
     static let vocalClarity: EQPreset = {
@@ -152,7 +173,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         bands[6].gain = 2.0   // 2 kHz
         bands[0].gain = -2.0  // reduce bass
         bands[1].gain = -1.5
-        return EQPreset(id: "vocal-clarity", name: "Vocal Clarity", bands: bands)
+        return builtIn(id: "vocal-clarity", name: "Vocal Clarity", bands: bands)
     }()
 
     static let trebleBoost: EQPreset = {
@@ -160,7 +181,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         bands[7].gain = 3.0   // 4 kHz
         bands[8].gain = 4.5   // 8 kHz
         bands[9].gain = 5.0   // 16 kHz
-        return EQPreset(id: "treble-boost", name: "Treble Boost", bands: bands)
+        return builtIn(id: "treble-boost", name: "Treble Boost", bands: bands)
     }()
 
     // Equal-loudness compensation for low listening levels (mild V shape).
@@ -168,7 +189,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         var bands = makeDefaultBands()
         let gains: [Float] = [5, 4, 2, 0, -1, -1, 0, 1.5, 3, 3.5]
         for (i, g) in gains.enumerated() { bands[i].gain = g }
-        return EQPreset(id: "loudness", name: "Loudness", bands: bands)
+        return builtIn(id: "loudness", name: "Loudness", bands: bands)
     }()
 
     // Spoken word: cut rumble, lift presence and articulation.
@@ -176,7 +197,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         var bands = makeDefaultBands()
         let gains: [Float] = [-8, -4, 0, 1, 2, 3, 3, 2, 0.5, -1]
         for (i, g) in gains.enumerated() { bands[i].gain = g }
-        return EQPreset(id: "podcast", name: "Podcast", bands: bands)
+        return builtIn(id: "podcast", name: "Podcast", bands: bands)
     }()
 
     // Electronic: sub-bass weight plus air, mids untouched.
@@ -184,7 +205,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         var bands = makeDefaultBands()
         let gains: [Float] = [4.5, 3.5, 1, 0, -0.5, 0, 0.5, 1, 2.5, 3.5]
         for (i, g) in gains.enumerated() { bands[i].gain = g }
-        return EQPreset(id: "electronic", name: "Electronic", bands: bands)
+        return builtIn(id: "electronic", name: "Electronic", bands: bands)
     }()
 
     // Rock: gentle V with guitar presence around 2–4 kHz.
@@ -192,7 +213,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         var bands = makeDefaultBands()
         let gains: [Float] = [3, 2, 0.5, -0.5, -1, 0.5, 2, 2.5, 2, 1]
         for (i, g) in gains.enumerated() { bands[i].gain = g }
-        return EQPreset(id: "rock", name: "Rock", bands: bands)
+        return builtIn(id: "rock", name: "Rock", bands: bands)
     }()
 
     // Beyerdynamic T5p 2nd Gen — corrective EQ toward Harman target
@@ -206,7 +227,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         bands[7].frequency = 3200; bands[7].gain = -5.0; bands[7].q = 2.00  // presence peak correction
         bands[8].gain = -3.5; bands[8].q = 2.50   // 8 kHz: treble peak correction
         bands[9].gain = -1.0; bands[9].q = 0.71   // 16 kHz high shelf: slight air reduction
-        return EQPreset(id: "t5p-harman", name: "T5p 2nd Harman", bands: bands)
+        return builtIn(id: "t5p-harman", name: "T5p 2nd Harman", bands: bands)
     }()
 
     // Beyerdynamic T5p 2nd Gen — bass boost with upper-range correction
@@ -221,7 +242,7 @@ struct EQPreset: Codable, Identifiable, Equatable {
         bands[7].frequency = 3200; bands[7].gain = -5.0; bands[7].q = 2.00  // presence peak correction
         bands[8].gain = -3.0; bands[8].q = 2.50   // 8 kHz: treble peak correction
         bands[9].gain = -1.0; bands[9].q = 0.71   // 16 kHz high shelf: slight air reduction
-        return EQPreset(id: "t5p-bass", name: "T5p 2nd Bass", bands: bands)
+        return builtIn(id: "t5p-bass", name: "T5p 2nd Bass", bands: bands)
     }()
 }
 
