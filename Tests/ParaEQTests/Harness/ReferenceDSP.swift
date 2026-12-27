@@ -54,15 +54,15 @@ enum ReferenceDSP {
         return y
     }
 
-    /// Direct convolution, delayed by `latency` samples.
+    /// Direct (time-domain) convolution, delayed by `latency` samples.
     static func convolve(_ x: [Float], _ h: [Float], latency: Int) -> [Double] {
+        let x = x.map(Double.init)
         var y = [Double](repeating: 0, count: x.count)
-        let taps = h.enumerated().filter { $0.element != 0 }
         x.withUnsafeBufferPointer { x in y.withUnsafeMutableBufferPointer { y in
-            for (k, c) in taps {
-                let shift = k + latency, c = Double(c)
-                guard shift < x.count else { continue }
-                for i in shift..<x.count { y[i] += c * Double(x[i - shift]) }
+            for (k, tap) in h.enumerated() where tap != 0 && k + latency < x.count {
+                var tap = Double(tap)
+                let out = y.baseAddress! + k + latency
+                vDSP_vsmaD(x.baseAddress!, 1, &tap, out, 1, out, 1, vDSP_Length(x.count - k - latency))
             }
         } }
         return y

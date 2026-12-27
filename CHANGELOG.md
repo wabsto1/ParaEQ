@@ -13,6 +13,10 @@
 - Imported impulse responses are converted from the original file whenever
   the engine rate changes, and keep their gain (resampling used to change
   the level by the rate ratio, e.g. +0.7 dB for a 44.1 kHz IR at 48 kHz).
+- Long impulse responses no longer overload playback at high sample rates.
+  The convolver now uses vectorized real FFTs: a 0.5 s stereo IR at 192 kHz
+  takes about 3% of the available time instead of about 160%. GraphicEQ is
+  cheaper too. Latency is unchanged.
 
 ## 2.3.0 — 2026-07-09
 

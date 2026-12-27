@@ -109,6 +109,33 @@ final class BaselineTests: XCTestCase {
         }
     }
 
+    /// Different long IRs per channel, through uneven callback sizes.
+    func testLongStereoImpulseResponsesMatchReference() throws {
+        let l = Signals.noise(amplitude: 0.25, count: 12000)
+        let r = Signals.noise(amplitude: 0.25, count: 12000, seed: 7)
+        let irL = Signals.noise(amplitude: 0.02, count: 5000, seed: 3)
+        let irR = Signals.noise(amplitude: 0.02, count: 3000, seed: 5)
+        let refL = ReferenceDSP.convolve(l, irL, latency: 512)
+        let refR = ReferenceDSP.convolve(r, irR, latency: 512)
+        for block in [512, 97, 4096] {
+            let fir = try XCTUnwrap(FIRConvolver(impulseResponses: [irL, irR]))
+            let y = OfflineChain.runStage(l, r, block: block, fir.process)
+            XCTAssertLessThan(Metrics.residualDB(y.l, refL), -135)
+            XCTAssertLessThan(Metrics.residualDB(y.r, refR), -135)
+        }
+    }
+
+    /// The longest IR at 192 kHz must leave most of the time free. The
+    /// original scalar version needed about twice the time available even in
+    /// a release build; this takes a few percent, so the limit is loose.
+    func testLongestImpulseResponseKeepsUpAt192kHz() throws {
+        let ir = Signals.noise(amplitude: 0.001, count: FIRConvolver.maxTaps, seed: 3)
+        let x = Signals.noise(amplitude: 0.25, count: 96000)
+        let fir = try XCTUnwrap(FIRConvolver(impulseResponses: [ir]))
+        let time = ContinuousClock().measure { _ = OfflineChain.runStage(x, x, fir.process) }
+        XCTAssertLessThan(time, .seconds(0.5 * 96000 / 192000))
+    }
+
     // MARK: Live edits
 
     /// Edits must reach the audio and settle on the new response, including
