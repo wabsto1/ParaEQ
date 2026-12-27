@@ -12,6 +12,9 @@ struct EQView: View {
     let presetManager: PresetManager
     @State private var hintState = HintState()
     @State private var selectedBand: Int?
+    /// Band indices in the order the list shows them.
+    @State private var bandOrder: [Int] = []
+    @State private var resort: Task<Void, Never>?
     @State private var keyMonitor: Any?
     @State private var hostWindow: NSWindow?
     @Environment(\.openWindow) private var openWindow
@@ -88,10 +91,12 @@ struct EQView: View {
         .onChange(of: presetManager.customPresets.count) { _, _ in
             registerHotkeys()
         }
-        .onChange(of: engine.activeBands.count) { _, _ in
-            selectedBand = nil
+        .onChange(of: engine.activeBands.count) { oldCount, _ in
+            // An index past the old bands is the one just added.
+            if let i = selectedBand, i < oldCount { selectedBand = nil }
         }
-        .onChange(of: engine.activeBands, initial: true) { _, newBands in
+        .onChange(of: engine.activeBands, initial: true) { oldBands, newBands in
+            sortBandList(afterEdit: BandOrder.isSingleEdit(from: oldBands, to: newBands))
             peakAbsDB = FrequencyResponse.peakAbsGainDB(for: newBands, design: engine.design)
         }
         .onChange(of: engine.design) { _, newDesign in
@@ -218,12 +223,12 @@ struct EQView: View {
     }
 
     private func cycleSelection(backward: Bool) {
-        let count = engine.activeBands.count
-        guard count > 0 else { return }
-        if let current = selectedBand {
-            selectedBand = ((current + (backward ? -1 : 1)) + count) % count
+        let order = shownBandOrder
+        guard !order.isEmpty else { return }
+        if let current = selectedBand.flatMap({ order.firstIndex(of: $0) }) {
+            selectedBand = order[(current + (backward ? -1 : 1) + order.count) % order.count]
         } else {
-            selectedBand = backward ? count - 1 : 0
+            selectedBand = backward ? order.last : order.first
         }
     }
 
@@ -738,29 +743,57 @@ struct EQView: View {
             .padding(.horizontal)
             .padding(.vertical, 4)
             Divider()
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(engine.activeBands.indices, id: \.self) { i in
-                        BandRow(
-                            index: i,
-                            band: bandBinding(i),
-                            isSelected: selectedBand == i,
-                            bandwidthOct: $bandwidthOct,
-                            onChange: { engine.applyBand(at: i) },
-                            onSelect: { selectedBand = i }
-                        )
-                        .contextMenu {
-                            Button("Remove Band", role: .destructive) {
-                                engine.removeBand(at: i)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        let order = shownBandOrder
+                        ForEach(Array(order.enumerated()), id: \.element) { position, i in
+                            BandRow(
+                                number: position + 1,
+                                band: bandBinding(i),
+                                isSelected: selectedBand == i,
+                                bandwidthOct: $bandwidthOct,
+                                onChange: { engine.applyBand(at: i) },
+                                onSelect: { selectedBand = i }
+                            )
+                            .contextMenu {
+                                Button("Remove Band", role: .destructive) {
+                                    engine.removeBand(at: i)
+                                }
+                                .disabled(engine.activeBands.count <= 1)
                             }
-                            .disabled(engine.activeBands.count <= 1)
-                        }
-                        if i < engine.activeBands.count - 1 {
-                            Divider().padding(.horizontal)
+                            if position < order.count - 1 {
+                                Divider().padding(.horizontal)
+                            }
                         }
                     }
                 }
+                .onChange(of: bandOrder) { _, _ in
+                    if let selectedBand { withAnimation { scroll.scrollTo(selectedBand) } }
+                }
             }
+        }
+    }
+
+    private var shownBandOrder: [Int] {
+        bandOrder.count == engine.activeBands.count
+            ? bandOrder : BandOrder.byFrequency(engine.activeBands)
+    }
+
+    /// While a band is being edited its row stays put, and moves to its new
+    /// place after a pause with the mouse button up.
+    private func sortBandList(afterEdit: Bool) {
+        resort?.cancel()
+        guard afterEdit else {
+            bandOrder = BandOrder.byFrequency(engine.activeBands)
+            return
+        }
+        resort = Task { @MainActor in
+            repeat {
+                try? await Task.sleep(for: .milliseconds(700))
+                if Task.isCancelled { return }
+            } while NSEvent.pressedMouseButtons != 0
+            withAnimation { bandOrder = BandOrder.byFrequency(engine.activeBands) }
         }
     }
 
@@ -895,7 +928,7 @@ private final class HostTrackingView: NSView {
 // MARK: - Band Row
 
 struct BandRow: View {
-    let index: Int
+    let number: Int
     @Binding var band: EQBand
     var isSelected = false
     @Binding var bandwidthOct: Bool
@@ -917,7 +950,7 @@ struct BandRow: View {
                         .onChange(of: band.enabled) { _, _ in onChange() }
                         .helpHint("Enable or bypass this band")
 
-                    Text("\(index + 1)")
+                    Text("\(number)")
                         .font(.caption.bold())
                         .frame(width: 18)
 

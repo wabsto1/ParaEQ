@@ -230,3 +230,21 @@ final class BalanceEntryTests: XCTestCase {
         }
     }
 }
+
+final class BandOrderTests: XCTestCase {
+    func testLowestFrequencyFirst() {
+        let bands = [3000, 100, 8000, 100, 20].map { Profiles.band($0, 3, 1.41) }
+        XCTAssertEqual(BandOrder.byFrequency(bands), [4, 1, 3, 0, 2], "equal ones keep their order")
+        XCTAssertEqual(BandOrder.byFrequency([]), [])
+    }
+
+    func testTellsEditsFromLoadedPresets() {
+        let bands = Profiles.headphone
+        var edited = bands
+        edited[2].frequency *= 2
+        XCTAssertTrue(BandOrder.isSingleEdit(from: bands, to: edited))
+        XCTAssertFalse(BandOrder.isSingleEdit(from: bands, to: bands))
+        XCTAssertFalse(BandOrder.isSingleEdit(from: bands, to: bands.reversed()))
+        XCTAssertFalse(BandOrder.isSingleEdit(from: bands, to: Array(bands.dropLast())))
+    }
+}

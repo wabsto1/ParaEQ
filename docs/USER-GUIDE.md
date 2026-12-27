@@ -134,6 +134,9 @@ Top to bottom:
 - **＋** adds a band **centered in the largest gap** of your current layout,
   with Q matched to the gap width; **right-click a band row → Remove Band**
   deletes one.
+- The list is **sorted by frequency**. When you change a band's frequency, its row
+  moves to its new place once you pause. Only the list is sorted; presets keep
+  their own band order.
 - Click a band row to expand it: filter type, frequency (20 Hz–20 kHz, log),
   gain (±24 dB), and Q (0.1–30, log). The checkbox enables/disables the band.
 - **Q or octaves**: click the **Q** label (in a band row or its expanded

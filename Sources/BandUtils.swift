@@ -48,6 +48,25 @@ func makeSuggestedBand(existing: [EQBand]) -> EQBand {
                   filterType: .parametric, enabled: true)
 }
 
+// MARK: - Order of the band list
+//
+// Only the list is sorted. The bands keep their own order, which presets are
+// compared by and selections and edits refer to.
+
+enum BandOrder {
+    /// Indices of the bands from the lowest frequency to the highest.
+    static func byFrequency(_ bands: [EQBand]) -> [Int] {
+        bands.indices.sorted {
+            (bands[$0].frequency, $0) < (bands[$1].frequency, $1)
+        }
+    }
+
+    /// One band was edited, as opposed to a preset or layout being loaded.
+    static func isSingleEdit(from old: [EQBand], to new: [EQBand]) -> Bool {
+        old.count == new.count && zip(old, new).filter { $0 != $1 }.count == 1
+    }
+}
+
 // MARK: - Graph gain range
 //
 // The response graph can show ±6/12/18/24 dB, or auto-scale to the smallest

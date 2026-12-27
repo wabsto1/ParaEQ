@@ -33,6 +33,8 @@
 - The headroom settings show the added latency.
 - Saving suggests the name of your current preset, and keeping it updates that
   preset instead of adding a second one. Built-in presets are never replaced.
+- The band list is sorted by frequency, also for presets with bands in another
+  order. A band you are editing moves to its new place when you pause.
 - LIM and CLIP indicators beside the level meter, and a warning when a manual
   preamp is too high for the curve.
 
@@ -79,6 +81,7 @@
 - Presets: saving one in L/R or Mid/Side mode no longer overwrites the other
   channel's curve, the panel and the pop-out window no longer lose each other's
   presets, and choosing a band layout no longer falls back to 10 bands.
+- A band added with ＋ is now selected, as intended.
 - The selected preset is remembered. After a relaunch the menu used to say Flat,
   whatever curve was loaded, and the panel and pop-out could disagree.
 - A preset pinned to a device is also applied when ParaEQ resumes by itself after
