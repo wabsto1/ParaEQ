@@ -117,11 +117,30 @@ extension EQBand {
 
 // MARK: - Preset
 
+/// Marks a preset whose bands describe the response at one particular sample
+/// rate. Presets without it (all from before version 2.4) are native-rate.
+struct ReferenceRateInfo: Codable, Equatable {
+    static let currentVersion = 1
+    var version = Self.currentVersion
+    var sampleRate: Double
+
+    /// nil when a later version of the app, or a broken file, asks for
+    /// something this one cannot do.
+    var usableRate: Double? {
+        version == Self.currentVersion && FilterDesign.supportedReferenceRates.contains(sampleRate)
+            ? sampleRate : nil
+    }
+}
+
 struct EQPreset: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var bands: [EQBand]
     var preamp: Float?
+    var reference: ReferenceRateInfo?
+
+    /// The rate to design for, or nil for native.
+    var referenceRate: Double? { reference?.usableRate }
 
     var isBuiltIn: Bool {
         Self.builtIn.contains { $0.id == id }

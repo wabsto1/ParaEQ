@@ -11,7 +11,7 @@ final class BaselineReport: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["PARAEQ_BASELINE_OUT"] else {
             throw XCTSkip("set PARAEQ_BASELINE_OUT to write the baseline report")
         }
-        precision(); coefficientError(); otherStages(); latency(); liveEdits(); autoPreamp(); peaks(); recovery()
+        precision(); coefficientError(); otherStages(); latency(); liveEdits(); referenceRate(); headroom(); adaptive(); protection(); peaks(); recovery()
         performance(); impulseResponseCost()
         try out.write(toFile: path, atomically: true, encoding: .utf8)
     }
@@ -151,24 +151,110 @@ final class BaselineReport: XCTestCase {
                 ["Rate", "Edit", "Settles within 1% (ms)", "Final residual vs fresh chain (dBFS)", "Peak bend", "Peak bend (dBFS)"], rows)
     }
 
-    private func autoPreamp() {
+    private func referenceRate() {
         var rows: [[String]] = []
-        func row(_ name: String, _ bands: [EQBand], _ fs: Double, extra: Double = 0, note: String = "") {
-            FrequencyResponse.sampleRate = fs
-            let auto = -Double(max(0, FrequencyResponse.peakGainDB(for: bands)))
-            let real = Metrics.densePeakDB(bands, sampleRate: fs) + extra
-            rows.append([name, "\(Int(fs))", f(auto, 2), f(real, 2), String(format: "%+.2f", real + auto), note])
+        func b(_ q: Float, _ g: Float, _ w: Float, _ t: FilterType = .parametric) -> [EQBand] { [Profiles.band(q, g, w, t)] }
+        let cases = Profiles.all + [
+            ("+12 dB at 16 kHz, Q 1.41", b(16000, 12, 1.41)), ("−12 dB at 16 kHz, Q 1.41", b(16000, -12, 1.41)),
+            ("+6 dB high shelf at 10 kHz", b(10000, 6, 0.7, .highShelf)), ("−9 dB high shelf at 16 kHz, Q 1.41", b(16000, -9, 1.41, .highShelf)),
+            ("Low pass at 8 kHz", b(8000, 0, 0.707, .lowPass)), ("LR24 low pass at 2 kHz", b(2000, 0, 0.707, .lrLowPass24)),
+            ("High pass at 8 kHz", b(8000, 0, 0.707, .highPass)), ("Band pass at 1 kHz", b(1000, 0, 1.41, .bandPass)),
+            ("Notch at 8 kHz, Q 5", b(8000, 0, 5, .bandStop)), ("−12 dB at 20 kHz, Q 0.7", b(20000, -12, 0.7)),
+        ]
+        for (name, bands) in cases {
+            rows.append([name] + Profiles.rates.filter { $0 != 48000 }.map { fs in
+                func error(_ sections: [BiquadCoefficients]) -> (max: Double, rms: Double) {
+                    let target = bands.flatMap { BiquadCoefficients.cascade(for: $0, sampleRate: 48000) }
+                    let points = (0..<1000).map { i -> (Double, Double) in
+                        let q = 20 * pow(900, Double(i) / 999), want = target.magnitudeDB(atFrequency: q, sampleRate: 48000)
+                        return (want, sections.magnitudeDB(atFrequency: q, sampleRate: fs) - want)
+                    }
+                    let floor = points.map(\.0).max()! - 40
+                    let e = points.filter { $0.0 >= floor }.map(\.1)
+                    return (e.map(abs).max()!, Metrics.rms(e))
+                }
+                let design = FilterDesign(sampleRate: fs, referenceRate: 48000)
+                let native = error(FilterDesign(sampleRate: fs).sections(for: bands)), fit = error(design.sections(for: bands))
+                let fell = design.accuracy(for: bands)!.fallbacks > 0 ? " (fallback)" : ""
+                return "\(f(native.max, 2)) → \(f(fit.max, 2)), rms \(f(fit.rms, 3))\(fell)"
+            })
         }
-        row("Headphone 10-band", Profiles.headphone, 48000)
-        row("15-band", Profiles.fifteenBand, 48000)
-        row("+12 dB at 1015 Hz, Q 5", [Profiles.band(1015, 12, 5)], 48000)
-        row("+12 dB at 1015 Hz, Q 30", [Profiles.band(1015, 12, 30)], 48000)
-        row("+12 dB at 15 Hz, Q 10", [Profiles.band(15, 12, 10)], 48000, note: "band centre is below the 20 Hz scan start")
-        row("Flat EQ + flat +6 dB GraphicEQ/IR", Profiles.flat, 48000, extra: 6, note: "FIR stage is not analysed")
-        FrequencyResponse.sampleRate = 48000
-        section("Auto-preamp", "What the engine's auto-preamp subtracts, against the true peak of the active response (dB). "
-                + "A positive remainder is boost that only the limiter catches.",
-                ["Case", "Rate", "Auto-preamp", "Actual peak gain", "Uncovered", "Note"], rows)
+        section("Reference-rate design", "Largest deviation from the 48 kHz response in dB, 20 Hz to 18 kHz, leaving out points over 40 dB below "
+                + "its top: native design → fitted design, then the fitted design's RMS deviation.",
+                ["Bands"] + Profiles.rates.filter { $0 != 48000 }.map { "\(Int($0))" }, rows)
+
+        // A new gain each time, so nothing comes from the cache.
+        let start = Date(), count = 50
+        for i in 0..<count {
+            _ = FilterDesign(sampleRate: 96000, referenceRate: 48000).sections(for: Profiles.headphone.map {
+                var b = $0; b.gain += Float(i + 1) / 1000; return b
+            })
+        }
+        out += "\nFitting the 10-band headphone profile takes \(f(Date().timeIntervalSince(start) / Double(count) * 1000, 2)) ms"
+            + " on the main thread, once per change. The running filters cost the same as native ones.\n"
+    }
+
+    private func headroom() {
+        var rows: [[String]] = []
+        func row(_ name: String, _ bands: [EQBand], bandsB: [EQBand]? = nil, mode: ChannelMode = .linked,
+                 crossfeed: CrossfeedMode = .off, fir: [[Double]]? = nil) {
+            let magnitude = fir.map { FIRMagnitude(impulseResponses: $0, sampleRate: 48000) }
+            let start = Date()
+            let estimate = Headroom.peakGainDB(bands: bands, bandsB: bandsB ?? bands, channelMode: mode, crossfeed: crossfeed,
+                                               fir: magnitude, design: .init())
+            let ms = Date().timeIntervalSince(start) * 1000
+            var c = OfflineChain.Config()
+            c.bands = bands; c.bandsB = bandsB; c.midSide = mode == .midSide
+            c.crossfeed = crossfeed; c.impulseResponses = fir
+            let worst = OfflineChain.worstGainDB(c, logN: 17)!
+            rows.append([name, f(-max(0, estimate), 2), f(worst, 2), f(ms, 2)])
+        }
+        let b = Profiles.headphone.map { var b = $0; b.gain = -b.gain; return b }
+        row("Headphone 10-band", Profiles.headphone)
+        row("15-band", Profiles.fifteenBand)
+        row("+12 dB at 1015 Hz, Q 30", [Profiles.band(1015, 12, 30)])
+        row("Left and right differ", Profiles.headphone, bandsB: b, mode: .stereo)
+        row("Mid and side differ", Profiles.headphone, bandsB: b, mode: .midSide)
+        row("Headphone + crossfeed", Profiles.headphone, crossfeed: .chuMoy)
+        row("Flat EQ + +6 dB impulse response", Profiles.flat, fir: [[pow(10, 6.0 / 20)]])
+        row("Headphone + echo (comb) response", Profiles.headphone, fir: [[0.8] + [Double](repeating: 0, count: 499) + [0.6]])
+        section("Automatic preamp", "The preamp for each setup against the highest gain of the real chain at any frequency from 0 Hz to Nyquist, "
+                + "from its impulse responses, with both channels at full scale in whatever phases add up worst (dB, 48 kHz).",
+                ["Setup", "Automatic preamp", "Highest gain", "Time to calculate (ms)"], rows)
+    }
+
+    private func adaptive() {
+        let boost = [Profiles.band(1000, 6, 1.41)]
+        var rows: [[String]] = []
+        for (name, amplitude) in [("−12 dBFS sine", 0.25), ("−3 dBFS sine", 0.7079), ("0 dBFS sine", 1.0)] {
+            let x = Signals.sine(1000, amplitude: amplitude, count: 48000, sampleRate: 48000)
+            let c = chain { $0.bands = boost; $0.adaptiveCeiling = Limiter.defaultCeiling }
+            let y = c.run(x, x).l
+            let y2 = c.run(x, x).l
+            rows.append([name, f(Metrics.dB(Metrics.peak(y)), 2), f(Metrics.dB(Metrics.peak(y2)), 2), f(Metrics.dB(Double(c.levels.trim)), 1),
+                         f(Metrics.dB(amplitude), 2)])
+        }
+        section("Adaptive headroom", "1 kHz sine through a +6 dB band at 1 kHz, limiter on. The automatic preamp would always subtract 6 dB.",
+                ["Signal", "Output peak, first second", "Output peak, next second", "Trim held", "Output peak with automatic preamp"], rows)
+    }
+
+    private func protection() {
+        var rows: [[String]] = []
+        let noise = Signals.noise(amplitude: 0.9, count: 48000)
+        for (name, limiter) in [("Limiter", true), ("Off", false)] {
+            let c = chain { $0.limiter = limiter }
+            let y = c.run(noise, noise).l, delay = limiter ? Int(48000 * 0.005) : 0
+            let same = zip(y[delay...], noise).allSatisfy { $0 == $1 }
+            _ = c.time(frames: 512, count: 100, input: noise)
+            let t = c.time(frames: 512, count: 1500, input: noise).sorted()
+            let over = chain { $0.limiter = limiter }
+            let loud = Signals.sine(1000, amplitude: 2, count: 48000, sampleRate: 48000)
+            _ = over.run(loud, loud)
+            rows.append([name, same ? "yes" : "no", "\(delay)", f(t[t.count / 2] * 1e6, 1), "\(over.levels.clipped)",
+                         f(Metrics.dB(Double(over.levels.limiterGain)), 2)])
+        }
+        section("Output protection", "Flat EQ at 48 kHz, noise peaking at −0.9 dBFS; the last two columns use a +6 dBFS sine for one second.",
+                ["Protection", "Output identical to input", "Delay (samples)", "Median callback (µs)", "Samples cut off", "Limiter gain (dB)"], rows)
     }
 
     private func peaks() {

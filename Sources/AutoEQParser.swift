@@ -4,9 +4,14 @@ struct AutoEQResult {
     var preamp: Float?
     var bands: [EQBand]
     var originalCount: Int
+    /// Set only by files that ParaEQ exported with a reference rate. Others
+    /// don't say, and guessing would change how they sound.
+    var referenceRate: Double?
 }
 
 enum AutoEQParser {
+    /// A comment to other programs, followed by the rate in Hz.
+    static let referenceRatePrefix = "# ParaEQ reference sample rate:"
 
     /// Parse an EqualizerAPO `GraphicEQ: f1 g1; f2 g2; …` line (AutoEQ
     /// GraphicEQ profile format). Returns nil if no such line exists.
@@ -32,9 +37,16 @@ enum AutoEQParser {
     static func parse(_ text: String) -> AutoEQResult {
         var preamp: Float?
         var bands: [EQBand] = []
+        var referenceRate: Double?
 
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix(referenceRatePrefix) {
+                let value = trimmed.dropFirst(referenceRatePrefix.count).split(separator: " ").first
+                referenceRate = value.flatMap { Double($0) }
+                    .flatMap { ReferenceRateInfo(sampleRate: $0).usableRate }
+                continue
+            }
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
 
             // Preamp line: "Preamp: -6.2 dB"
@@ -59,7 +71,7 @@ enum AutoEQParser {
         if let p = preamp { preamp = min(max(p, -24), 24) }
         let originalCount = bands.count
         return AutoEQResult(preamp: preamp, bands: EQBand.sanitized(bands),
-                            originalCount: originalCount)
+                            originalCount: originalCount, referenceRate: referenceRate)
     }
 
     private static func parseFilterLine(_ line: String) -> EQBand? {

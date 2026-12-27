@@ -13,12 +13,13 @@ final class PresetManager {
         loadPresets()
     }
 
-    func save(name: String, bands: [EQBand], preamp: Float?) {
+    func save(name: String, bands: [EQBand], preamp: Float?, referenceRate: Double?) {
         let preset = EQPreset(
             id: UUID().uuidString,
             name: name,
             bands: bands,
-            preamp: preamp
+            preamp: preamp,
+            reference: referenceRate.map { ReferenceRateInfo(sampleRate: $0) }
         )
         customPresets.append(preset)
         persistPresets()

@@ -9,6 +9,11 @@ import Foundation
 // of latency. No allocation in process() — realtime-safe.
 
 final class Limiter {
+    /// Highest sample it lets through.
+    static let defaultCeiling = 0.985
+    /// Lowest gain applied during the last `process` call; 1 = untouched.
+    private(set) var lowestGain = 1.0
+
     private let lookahead: Int
     private let ceiling: Double
     private let releaseCoef: Double
@@ -28,7 +33,7 @@ final class Limiter {
     private var sampleCounter = 0
 
     init(sampleRate: Double, lookaheadMs: Double = 5, releaseMs: Double = 60,
-         ceiling: Double = 0.985) {
+         ceiling: Double = Limiter.defaultCeiling) {
         lookahead = max(1, Int(sampleRate * lookaheadMs / 1000))
         self.ceiling = ceiling
         releaseCoef = 1.0 - exp(-1.0 / (releaseMs / 1000 * sampleRate))
@@ -53,6 +58,7 @@ final class Limiter {
     /// Process planar stereo in place.
     func process(l: UnsafeMutablePointer<Double>, r: UnsafeMutablePointer<Double>,
                  frames: Int) {
+        lowestGain = 1
         for i in 0..<frames {
             let inL = l[i]
             let inR = r[i]
@@ -85,6 +91,8 @@ final class Limiter {
             } else {
                 envelope += releaseCoef * (windowMin - envelope)
             }
+
+            lowestGain = min(lowestGain, envelope)
 
             // Delayed audio × gain (+ hard safety clamp; NaN fails both
             // comparisons, so it needs its own branch or it reaches the DAC)
