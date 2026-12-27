@@ -1,4 +1,5 @@
 import Accelerate
+import CAtomics
 import CoreAudio
 import Foundation
 
@@ -64,9 +65,8 @@ struct GainRamp {
 // Everything between the tap's input buffers and the device's output buffers.
 // The IOProc and the offline test harness both run this exact code.
 //
-//   Float32 input → stage + per-app mix → preamp → [M/S] → EQ → [M/S decode]
-//     → FIR → crossfeed → [adaptive trim] → volume × balance
-//     → [calibration tone] → [limiter] → Float32 output
+//   Float32 input → stage + per-app mix → tonal stages → [A/B comparison]
+//     → volume × balance → [calibration tone] → [limiter] → Float32 output
 //
 // Samples are Float64 everywhere between the two buffer formats.
 
@@ -89,7 +89,12 @@ final class RenderChain {
         var measure: Float = 0
         /// Linear gain per exception tap, in tap order; unused slots 0.
         var appGains = SIMD16<Double>.zero
+        /// Highest level the true-peak limiter lets through, linear.
+        var truePeakCeiling = pow(10, Double(TruePeakLimiter.defaultCeilingDB) / 20)
 
+        var tonal: TonalStages.Settings {
+            .init(preamp: preamp, adaptiveCeiling: adaptiveCeiling, trim: trim, trimResets: trimResets)
+        }
         var gainL: Double { volume * (balance > 0 ? 1 - balance : 1) }
         var gainR: Double { volume * (balance < 0 ? 1 + balance : 1) }
     }
@@ -102,6 +107,9 @@ final class RenderChain {
         var demand: Float = 0
         /// Lowest gain the limiter applied.
         var limiterGain: Float = 1
+        /// Highest level between samples going into and coming out of the
+        /// true-peak limiter; 0 in other modes, which do not measure it.
+        var truePeakIn: Float = 0, truePeakOut: Float = 0
         /// Samples over full scale that had to be cut off.
         var clipped = 0
         /// Gain adaptive headroom is holding (the latest, not an extreme).
@@ -112,49 +120,71 @@ final class RenderChain {
             peakR = max(peakR, new.peakR)
             demand = max(demand, new.demand)
             limiterGain = min(limiterGain, new.limiterGain)
+            truePeakIn = max(truePeakIn, new.truePeakIn)
+            truePeakOut = max(truePeakOut, new.truePeakOut)
             clipped += new.clipped
             trim = new.trim
+        }
+    }
+
+    /// The last stage before the device.
+    enum Protection {
+        /// Only samples over full scale are touched.
+        case none
+        case limiter(Limiter)
+        case truePeak(TruePeakLimiter)
+
+        var latency: Int {
+            switch self {
+            case .none: 0
+            case .limiter(let l): l.latency
+            case .truePeak(let l): l.latency
+            }
         }
     }
 
     static let appSlots = SIMD16<Double>.scalarCount
     /// Longer callbacks are processed in slices of this many frames.
     static let maxFrames = 4096
-    let eq: BiquadEQ
+    /// Samples from input to output.
+    var latency: Int { tonal.latency + protection.latency }
 
-    private let limiter: Limiter?
-    private let crossfeed: Crossfeed?
-    private let convolver: FIRConvolver?
+    private let tonal: TonalStages
+    private let protection: Protection
     private let spectrum: SpectrumTap?
-    private let midSide: Bool
     private let tone: MultiTone
     private let stageL, stageR: UnsafeMutablePointer<Double>
     private let appRamps: UnsafeMutablePointer<GainRamp>
-    private var preamp, gainL, gainR: GainRamp
-    private var trim: AdaptiveTrim
-    private var trimResets: Int
+    private var gainL, gainR: GainRamp
     private let mailbox: Mailbox<Controls>
     private var controls: Controls
 
+    /// A comparison as the render thread sees it: no reference counting, and
+    /// the flag can be set without touching the object.
+    private struct ComparisonHandle {
+        let object: Unmanaged<Comparison>
+        let finished: UnsafeMutablePointer<Int32>
+    }
+    /// What to play next; no handle means the normal sound.
+    private struct ComparisonRequest { var handle: ComparisonHandle? }
+    private let comparisons = Mailbox { ComparisonRequest() }
+    /// Main thread: keeps comparisons alive until the render thread is done.
+    private var owned: [Comparison] = []
+    // Render thread: the one playing, the one to follow, and the one that
+    // ended during the last callback.
+    private var comparison, nextComparison, endedComparison: ComparisonHandle?
+
     /// `controls` are the starting values; later ones arrive through `post`.
-    /// Without a limiter, only samples over full scale are touched.
-    init(eq: BiquadEQ, limiter: Limiter?, crossfeed: Crossfeed?, convolver: FIRConvolver?,
-         spectrum: SpectrumTap?, midSide: Bool, controls: Controls) {
-        self.eq = eq
-        self.limiter = limiter
-        self.crossfeed = crossfeed
-        self.convolver = convolver
+    init(tonal: TonalStages, protection: Protection, spectrum: SpectrumTap?, sampleRate rate: Double,
+         controls: Controls) {
+        self.tonal = tonal
+        self.protection = protection
         self.spectrum = spectrum
-        self.midSide = midSide
         self.controls = controls
         mailbox = Mailbox { controls }
-        let rate = eq.sampleRate
         tone = MultiTone(sampleRate: rate)
-        preamp = GainRamp(controls.preamp, sampleRate: rate)
         gainL = GainRamp(controls.gainL, sampleRate: rate)
         gainR = GainRamp(controls.gainR, sampleRate: rate)
-        trim = AdaptiveTrim(gain: controls.trim, sampleRate: rate)
-        trimResets = controls.trimResets
         appRamps = .allocate(capacity: Self.appSlots)
         for i in 0..<Self.appSlots {
             (appRamps + i).initialize(to: GainRamp(controls.appGains[i], sampleRate: rate))
@@ -176,16 +206,29 @@ final class RenderChain {
         mailbox.post { $0 = controls }
     }
 
+    /// Main thread: fade over to a new comparison (each object only once), or
+    /// back to the normal sound with nil.
+    func compare(_ new: Comparison?) {
+        releaseFinishedComparisons()
+        if let new { owned.append(new) }
+        comparisons.post {
+            $0.handle = new.map { .init(object: .passUnretained($0), finished: $0.finished) }
+        }
+    }
+
+    /// Main thread: free comparisons that have faded out. Call now and then.
+    func releaseFinishedComparisons() {
+        owned.removeAll { catomics_load($0.finished) != 0 }
+    }
+
     /// Render one callback and return its levels. Without input the output is
     /// left alone (Core Audio has already cleared it).
     /// Realtime-safe: no allocation, no locks.
     func render(input: UnsafeMutableAudioBufferListPointer,
                 output: UnsafeMutableAudioBufferListPointer) -> Levels {
         if let new = mailbox.take() { controls = new }
-        if controls.trimResets != trimResets {
-            trimResets = controls.trimResets
-            trim.reset(to: controls.trim)
-        }
+        tonal.apply(controls.tonal)
+        updateComparison()
         for i in 0..<Self.appSlots { appRamps[i].setTarget(controls.appGains[i]) }
         var levels = Levels()
         var done = 0, frames = Self.maxFrames
@@ -198,7 +241,7 @@ final class RenderChain {
             done += frames
         }
         if done > 0 { clear(output, from: done) }
-        levels.trim = Float(trim.gain)
+        levels.trim = Float(tonal.heldTrim)
         return levels
     }
 
@@ -207,11 +250,20 @@ final class RenderChain {
         // Pre-EQ spectrum sees the raw source, before preamp.
         spectrum?.writePre(l: stageL, r: stageR, frames: frames)
 
-        // The preamp belongs to the EQ curve, so bypass switches both at once
-        // rather than ramping one while the other has already gone.
-        preamp.setTarget(controls.preamp)
-        if !controls.bypassed { applyTonalStages(frames) }
-        preamp.advance(frames)
+        if let handle = comparison {
+            let c = handle.object.takeUnretainedValue()
+            c.takeInput(l: stageL, r: stageR, frames: frames)
+            tonal.process(l: stageL, r: stageR, frames: frames, settings: controls.tonal)
+            c.process(l: stageL, r: stageR, frames: frames, bypassed: controls.bypassed)
+            if c.isOver {
+                endedComparison = comparison
+                comparison = nextComparison
+                nextComparison = nil
+            }
+        } else {
+            tonal.process(l: stageL, r: stageR, frames: frames, settings: controls.tonal,
+                          skipped: controls.bypassed)
+        }
 
         gainL.setTarget(controls.gainL)
         gainR.setTarget(controls.gainR)
@@ -233,36 +285,38 @@ final class RenderChain {
             }
         }
         levels.demand = max(levels.demand, Float(max(samplePeak(stageL, frames), samplePeak(stageR, frames))))
-        if let limiter {
+        switch protection {
+        case .none: break
+        case .limiter(let limiter):
             limiter.process(l: stageL, r: stageR, frames: frames)
             levels.limiterGain = min(levels.limiterGain, Float(limiter.lowestGain))
+        case .truePeak(let limiter):
+            limiter.ceiling = controls.truePeakCeiling
+            limiter.process(l: stageL, r: stageR, frames: frames)
+            levels.limiterGain = min(levels.limiterGain, Float(limiter.lowestGain))
+            levels.truePeakIn = max(levels.truePeakIn, Float(limiter.inputPeak))
+            levels.truePeakOut = max(levels.truePeakOut, Float(limiter.outputPeak))
         }
         spectrum?.writePost(l: stageL, r: stageR, frames: frames)
     }
 
-    private func applyTonalStages(_ frames: Int) {
-        preamp.multiply(stageL, frames: frames)
-        preamp.multiply(stageR, frames: frames)
-        if midSide {
-            for f in 0..<frames {
-                let m = (stageL[f] + stageR[f]) * 0.5
-                let s = (stageL[f] - stageR[f]) * 0.5
-                stageL[f] = m
-                stageR[f] = s
-            }
+    /// Take over a posted comparison; the current one fades out first.
+    private func updateComparison() {
+        // Set only now: during the callback it ended in, this thread still
+        // held on to the object.
+        if let ended = endedComparison {
+            _ = catomics_exchange(ended.finished, 1)
+            endedComparison = nil
         }
-        eq.process(l: stageL, r: stageR, frames: frames)
-        if midSide {
-            for f in 0..<frames {
-                let m = stageL[f]
-                let s = stageR[f]
-                stageL[f] = m + s
-                stageR[f] = m - s
-            }
+        guard let request = comparisons.take() else { return }
+        if let dropped = nextComparison { _ = catomics_exchange(dropped.finished, 1) }
+        nextComparison = nil
+        if let comparison {
+            comparison.object.takeUnretainedValue().end()
+            nextComparison = request.handle
+        } else {
+            comparison = request.handle
         }
-        convolver?.process(l: stageL, r: stageR, frames: frames)
-        crossfeed?.process(l: stageL, r: stageR, frames: frames)
-        trim.process(l: stageL, r: stageR, frames: frames, ceiling: controls.adaptiveCeiling)
     }
 
     /// Copy the finished audio to Float32 device buffers, interleaved or
@@ -271,7 +325,10 @@ final class RenderChain {
     private func write(_ frames: Int, to output: UnsafeMutableAudioBufferListPointer, at offset: Int,
                        _ levels: inout Levels) {
         var channel = 0
-        for buf in output {
+        // By index: an iterator over this Core Audio type allocates the first
+        // time it is used.
+        for b in 0..<output.count {
+            let buf = output[b]
             let n = max(Int(buf.mNumberChannels), 1)
             guard let data = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
             let count = min(max(Int(buf.mDataByteSize) / (n * 4) - offset, 0), frames)
@@ -296,7 +353,8 @@ final class RenderChain {
 
     /// Silence whatever the input did not cover.
     private func clear(_ output: UnsafeMutableAudioBufferListPointer, from offset: Int) {
-        for buf in output {
+        for b in 0..<output.count {
+            let buf = output[b]
             let start = offset * max(Int(buf.mNumberChannels), 1) * 4
             guard let data = buf.mData, start < Int(buf.mDataByteSize) else { continue }
             memset(data + start, 0, Int(buf.mDataByteSize) - start)

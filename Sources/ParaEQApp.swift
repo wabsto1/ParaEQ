@@ -34,5 +34,11 @@ struct ParaEQApp: App {
             BalanceWizardView(engine: engine)
         }
         .windowResizability(.contentSize)
+
+        // Its own window too: it has to stay open while the user listens.
+        Window("Compare", id: "comparison") {
+            ComparisonView(engine: engine)
+        }
+        .windowResizability(.contentSize)
     }
 }

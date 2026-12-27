@@ -65,20 +65,25 @@ final class FilterDesignTests: XCTestCase {
     }
 
     /// Every kind of band over the whole parameter range: the result must be
-    /// stable, finite and no longer than before.
-    func testEveryFitIsUsable() {
+    /// stable, finite and no longer than before. One test per rate, as each
+    /// takes several seconds and separate tests can run in parallel.
+    func testEveryFitIsUsableAt16000() { checkEveryFit(at: 16000) }
+    func testEveryFitIsUsableAt32000() { checkEveryFit(at: 32000) }
+    func testEveryFitIsUsableAt44100() { checkEveryFit(at: 44100) }
+    func testEveryFitIsUsableAt96000() { checkEveryFit(at: 96000) }
+    func testEveryFitIsUsableAt384000() { checkEveryFit(at: 384000) }
+
+    private func checkEveryFit(at fs: Double) {
         for type in FilterType.allCases {
-            for fs in [16000.0, 32000, 44100, 96000, 384000] {
-                for f in [20, 200, 2000, 7000, 12000, 20000] as [Float] {
-                    for (g, q) in [(24, 0.1), (-24, 1), (6, 5), (12, 30)] as [(Float, Float)] {
-                        let band = Profiles.band(f, g, q, type), what = "\(type) \(f) Hz \(g) dB Q \(q) at \(fs)"
-                        let native = BiquadCoefficients.cascade(for: band, sampleRate: fs)
-                        let fitted = design(fs).sections(for: band)
-                        XCTAssertEqual(fitted.count, native.count, what)
-                        XCTAssertTrue(fitted.allSatisfy(\.isFiniteAndStable), what)
-                        let a = design(fs).accuracy(for: [band])!
-                        XCTAssertTrue(a.maxErrorDB.isFinite, what)
-                    }
+            for f in [20, 200, 2000, 7000, 12000, 20000] as [Float] {
+                for (g, q) in [(24, 0.1), (-24, 1), (6, 5), (12, 30)] as [(Float, Float)] {
+                    let band = Profiles.band(f, g, q, type), what = "\(type) \(f) Hz \(g) dB Q \(q) at \(fs)"
+                    let native = BiquadCoefficients.cascade(for: band, sampleRate: fs)
+                    let fitted = design(fs).sections(for: band)
+                    XCTAssertEqual(fitted.count, native.count, what)
+                    XCTAssertTrue(fitted.allSatisfy(\.isFiniteAndStable), what)
+                    let a = design(fs).accuracy(for: [band])!
+                    XCTAssertTrue(a.maxErrorDB.isFinite, what)
                 }
             }
         }

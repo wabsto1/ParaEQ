@@ -26,7 +26,9 @@ enum InputStaging {
     ) -> Int {
         var frames = 0
         var channel = 0
-        for buf in inABL {
+        // By index, as an iterator would allocate the first time.
+        for b in 0..<inABL.count {
+            let buf = inABL[b]
             let n = max(Int(buf.mNumberChannels), 1)
             guard let data = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
             let bufFrames = min(max(Int(buf.mDataByteSize) / (n * 4) - offset, 0), maxFrames)

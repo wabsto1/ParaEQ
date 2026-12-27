@@ -26,6 +26,8 @@ enum HeadroomMode: String, CaseIterable, Identifiable {
 enum OutputProtection: String, CaseIterable, Identifiable {
     /// Lookahead limiter: turns the level down around the peak, 5 ms latency.
     case limiter
+    /// Also keeps the curve between samples under an adjustable ceiling.
+    case truePeak
     /// No processing and no latency. Peaks over full scale are cut off, which
     /// distorts; that is a last resort, not a kind of limiting.
     case none
@@ -34,6 +36,7 @@ enum OutputProtection: String, CaseIterable, Identifiable {
     var name: String {
         switch self {
         case .limiter: "Limiter"
+        case .truePeak: "True Peak"
         case .none: "Off"
         }
     }

@@ -18,6 +18,8 @@ final class OfflineChain {
         var bypassed = false
         /// The engine always limits; off isolates the stages before it.
         var limiter = true
+        /// Limit true peaks instead, to the ceiling in dBTP.
+        var truePeakCeilingDB: Double?
         /// The engine always feeds the spectrum rings.
         var spectrum = false
         var sampleRate: Double = 48000
@@ -31,7 +33,7 @@ final class OfflineChain {
     var controls: RenderChain.Controls { didSet { chain.post(controls) } }
     /// Everything rendered so far.
     private(set) var levels = RenderChain.Levels()
-    private let chain: RenderChain
+    let chain: RenderChain
     private let interleaved: UnsafeMutablePointer<Float>
     private let input, output: UnsafeMutableAudioBufferListPointer
     /// Larger than the chain's own slices, to test long callbacks.
@@ -42,21 +44,37 @@ final class OfflineChain {
                                 design: .init(sampleRate: config.sampleRate,
                                               referenceRate: config.referenceRate)) else { return nil }
         self.eq = eq
-        controls = .init(preamp: pow(10, config.preampDB / 20), volume: config.volume,
+        var controls = RenderChain.Controls(preamp: pow(10, config.preampDB / 20), volume: config.volume,
                          balance: config.balance, bypassed: config.bypassed,
                          adaptiveCeiling: config.adaptiveCeiling)
+        if let dB = config.truePeakCeilingDB { controls.truePeakCeiling = pow(10, dB / 20) }
+        self.controls = controls
+        let protection: RenderChain.Protection = if !config.limiter { .none } else if config.truePeakCeilingDB != nil {
+            .truePeak(TruePeakLimiter(sampleRate: config.sampleRate, ceiling: controls.truePeakCeiling))
+        } else { .limiter(Limiter(sampleRate: config.sampleRate)) }
         chain = RenderChain(
-            eq: eq,
-            limiter: config.limiter ? Limiter(sampleRate: config.sampleRate) : nil,
-            crossfeed: config.crossfeed == .off
-                ? nil : Crossfeed(mode: config.crossfeed, sampleRate: config.sampleRate),
-            convolver: config.impulseResponses.flatMap { FIRConvolver(impulseResponses: $0) },
+            tonal: Self.stages(config, eq: eq), protection: protection,
             spectrum: config.spectrum ? SpectrumTap(sampleRate: config.sampleRate) : nil,
-            midSide: config.midSide, controls: controls)
+            sampleRate: config.sampleRate, controls: controls)
         interleaved = .allocate(capacity: Self.maxFrames * 2)
         interleaved.initialize(repeating: 0, count: Self.maxFrames * 2)
         input = AudioBufferList.allocate(maximumBuffers: 1)
         output = AudioBufferList.allocate(maximumBuffers: 2)
+    }
+
+    /// The tonal part of a configuration, as a comparison needs it.
+    static func stages(_ config: Config, eq: BiquadEQ? = nil) -> TonalStages {
+        TonalStages(
+            eq: eq ?? BiquadEQ(bandsA: config.bands, bandsB: config.bandsB,
+                               design: .init(sampleRate: config.sampleRate, referenceRate: config.referenceRate))!,
+            convolver: config.impulseResponses.flatMap { FIRConvolver(impulseResponses: $0) },
+            crossfeed: config.crossfeed == .off
+                ? nil : Crossfeed(mode: config.crossfeed, sampleRate: config.sampleRate),
+            midSide: config.midSide, settings: settings(config))
+    }
+
+    static func settings(_ config: Config) -> TonalStages.Settings {
+        .init(preamp: pow(10, config.preampDB / 20), adaptiveCeiling: config.adaptiveCeiling)
     }
 
     deinit {

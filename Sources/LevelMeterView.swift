@@ -85,3 +85,29 @@ struct PeakMarginView: View {
         }
     }
 }
+
+/// What the true-peak limiter does, in the headroom settings.
+struct TruePeakView: View {
+    var engine: AudioEngine
+
+    var body: some View {
+        let reading = engine.gainReading
+        VStack(spacing: 4) {
+            row("True peak before", level(reading.truePeakInDB))
+            row("True peak after", level(reading.truePeakOutDB))
+            row("Gain reduction", String(format: "%.1f dB", reading.limitingDB))
+        }
+    }
+
+    private func level(_ dB: Double) -> String {
+        dB <= GainMeter.silenceDB ? "no signal" : String(format: "%+.1f dBTP", dB)
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value).monospacedDigit()
+        }
+    }
+}

@@ -280,13 +280,14 @@ final class HeadroomSettingsTests: XCTestCase {
     func testDefaultsProtect() {
         // The test runner has its own settings, but an earlier run may have
         // left some there.
-        for key in ["outputProtection", "referenceRate", "headroomMode", "headroomMargin", "autoPreamp"] {
+        for key in ["outputProtection", "truePeakCeiling", "referenceRate", "headroomMode", "headroomMargin", "autoPreamp"] {
             UserDefaults.standard.removeObject(forKey: "paraeq." + key)
         }
         let engine = AudioEngine()
         XCTAssertEqual(engine.headroomMode, .auto)
         XCTAssertEqual(engine.headroomMargin, 0)
         XCTAssertEqual(engine.outputProtection, .limiter)
+        XCTAssertEqual(engine.truePeakCeilingDB, -1)
         XCTAssertNil(engine.referenceRate)
     }
 
