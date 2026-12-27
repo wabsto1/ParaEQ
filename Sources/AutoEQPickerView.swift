@@ -107,8 +107,10 @@ struct AutoEQPickerView: View {
         status = nil
         Task {
             defer { loadingEntry = nil }
-            let encoded = entry.path.addingPercentEncoding(
-                withAllowedCharacters: .urlPathAllowed) ?? entry.path
+            // The index has its links encoded already.
+            let path = entry.path.removingPercentEncoding ?? entry.path
+            let encoded = path.addingPercentEncoding(
+                withAllowedCharacters: .urlPathAllowed) ?? path
             let nameEncoded = entry.name.addingPercentEncoding(
                 withAllowedCharacters: .urlPathAllowed) ?? entry.name
             let url = URL(string:

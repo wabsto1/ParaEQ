@@ -79,15 +79,24 @@ enum IRLoader {
     /// that ripple instead, at most 64 source samples (1.5 ms at 44.1 kHz).
     ///
     /// Output sample n sits at source position n·M/L, so only L different
-    /// sets of weights are needed.
+    /// sets of weights are needed. Unusual rates would need very many; the
+    /// nearest ratio with fewer is off by about one part per million at most.
     static func resample(_ channels: [[Double]], from source: Double, to target: Double) -> [[Double]] {
         let a = Int(source.rounded()), b = Int(target.rounded())
         guard a != b, a > 0, b > 0, let count = channels.first?.count, count > 0 else { return channels }
         func gcd(_ x: Int, _ y: Int) -> Int { y == 0 ? x : gcd(y, x % y) }
-        let L = b / gcd(a, b), M = a / gcd(a, b)
-
+        var L = b / gcd(a, b), M = a / gcd(a, b)
         let cutoff = min(1, Double(b) / Double(a))      // of the source Nyquist
         let half = Int((64 / cutoff).rounded(.up)), width = 2 * half
+        let maxL = 1_500_000 / width
+        if L > maxL {
+            func ratio(_ l: Int) -> (M: Int, error: Double) {
+                let exact = Double(a) * Double(l) / Double(b), m = max(1, exact.rounded())
+                return (Int(m), abs(exact - m) / Double(l))
+            }
+            L = (1...maxL).min { ratio($0).error < ratio($1).error }!
+            M = ratio(L).M
+        }
         let beta = 12.0, i0 = bessel0(beta)
         // Fewer taps per second would lower the filter's gain; b/a undoes it.
         let gain = cutoff * Double(a) / Double(b)

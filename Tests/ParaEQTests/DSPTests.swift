@@ -213,6 +213,18 @@ final class AutoEQParserTests: XCTestCase {
         XCTAssertFalse(result.bands[3].enabled)
     }
 
+    /// The same defaults as Equalizer APO.
+    func testFiltersWithoutQ() {
+        let lines = ["HP Fc 80 Hz", "LP Fc 80 Hz", "BP Fc 80 Hz", "NO Fc 50 Hz", "PK Fc 80 Hz Gain 3 dB",
+                     "LS Fc 80 Hz Gain 0 dB", "HS Fc 80 Hz Gain 12 dB", "HPQ Fc 80 Hz Q 2"]
+        let q = AutoEQParser.parse(lines.map { "Filter: ON " + $0 }.joined(separator: "\n")).bands.map(\.q)
+        // Shelves with slope 0.9: 1/Q² = (A + 1/A)(1/0.9 − 1) + 2.
+        for (got, want) in zip(q, [0.7071, 0.7071, 0.7071, 30, 1.41, 0.6708, 0.6626, 2] as [Float]) {
+            XCTAssertEqual(got, want, accuracy: 0.0005)
+        }
+        XCTAssertEqual(q.count, lines.count)
+    }
+
     func testBandwidthOctToQ() {
         let text = "Filter 1: ON PK Fc 1000 Hz Gain 3.0 dB BW Oct 1.0"
         let result = AutoEQParser.parse(text)

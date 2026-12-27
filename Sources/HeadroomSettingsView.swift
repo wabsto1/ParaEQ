@@ -90,13 +90,16 @@ struct HeadroomSettingsView: View {
     @ViewBuilder
     private var designStatus: some View {
         let rate = String(format: "%g kHz", engine.sampleRate / 1000)
+        let fits = (engine.channelMode == .linked ? [engine.bands] : [engine.bands, engine.bandsB])
+            .compactMap { engine.design.accuracy(for: $0) }
         if engine.referenceRate == nil {
             note("Treble bands change shape slightly with the device's sample rate (now \(rate)).")
-        } else if let fit = engine.design.accuracy(for: engine.activeBands) {
+        } else if let maxErrorDB = fits.map(\.maxErrorDB).max() {
+            let fallbacks = fits.reduce(0) { $0 + $1.fallbacks }
             note(String(format: "Same curve at every sample rate. At %@ it is within %.2f dB up to 18 kHz.",
-                        rate, fit.maxErrorDB))
-            if fit.fallbacks > 0 {
-                Label("\(fit.fallbacks) band(s) could not be matched and use the native design.",
+                        rate, maxErrorDB))
+            if fallbacks > 0 {
+                Label("\(fallbacks) band(s) could not be matched and use the native design.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
             }

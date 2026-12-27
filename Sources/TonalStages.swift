@@ -4,7 +4,7 @@ import Foundation
 //
 //   preamp → [M/S] → EQ → [M/S decode] → FIR → crossfeed → [adaptive trim]
 //
-// Everything A/B bypass skips. The normal path has one of these; an A/B
+// Everything A/B bypass leaves out. The normal path has one of these; an A/B
 // comparison runs more of them side by side, each with its own filter memory.
 
 final class TonalStages {
@@ -50,15 +50,12 @@ final class TonalStages {
         }
     }
 
-    /// Process planar stereo in place, after `apply`. When skipped, the audio
-    /// is left alone and only the preamp's ramp moves on: it belongs to the EQ
-    /// curve, so bypass switches both at once. Realtime-safe.
+    /// Process planar stereo in place, after `apply`. Realtime-safe.
     func process(l: UnsafeMutablePointer<Double>, r: UnsafeMutablePointer<Double>, frames: Int,
-                 settings: Settings, skipped: Bool = false) {
-        defer { preamp.advance(frames) }
-        if skipped { return }
+                 settings: Settings) {
         preamp.multiply(l, frames: frames)
         preamp.multiply(r, frames: frames)
+        preamp.advance(frames)
         if midSide {
             for f in 0..<frames {
                 let m = (l[f] + r[f]) * 0.5

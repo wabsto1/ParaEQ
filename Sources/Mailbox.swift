@@ -31,10 +31,14 @@ final class Mailbox<T> {
     }
 
     /// Writer: publish a value, replacing any that was never taken. `fill`
-    /// must set the whole slot, which holds an older value.
-    func post(_ fill: (inout T) -> Void) {
+    /// must set the whole slot, which holds an older value. Returns whether it
+    /// did replace one.
+    @discardableResult
+    func post(_ fill: (inout T) -> Void) -> Bool {
         fill(&slots[Int(writing)])
-        writing = catomics_exchange(shared, writing | Self.fresh) & 3
+        let old = catomics_exchange(shared, writing | Self.fresh)
+        writing = old & 3
+        return old & Self.fresh != 0
     }
 
     /// Reader: the newest value, or nil if there is none since the last call.

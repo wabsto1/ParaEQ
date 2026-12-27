@@ -85,6 +85,19 @@ final class RenderChainTests: XCTestCase {
         XCTAssertTrue(y[4096..<8192].elementsEqual(x[4096..<8192]))
     }
 
+    /// The stages' memory must follow the music during bypass, not keep what
+    /// played before it.
+    func testLeavingBypassDoesNotReplayOldAudio() throws {
+        let c = try chain {
+            $0.limiter = false; $0.crossfeed = .chuMoy
+            $0.impulseResponses = [Signals.ir(amplitude: 0.1, count: 30000)]
+        }
+        let loud = Signals.noise(amplitude: 0.5, count: 48000), silence = [Float](repeating: 0, count: 48000)
+        let y = c.run(loud + silence, loud + silence) { c.controls.bypassed = (40960..<90112).contains($0) }.l
+        XCTAssertGreaterThan(Metrics.peak(Array(y[..<40960])), 0.1)
+        XCTAssertLessThan(Metrics.peak(Array(y[90112...])), 1e-6)
+    }
+
     func testGainRamp() {
         var g = GainRamp(1, sampleRate: 1000)      // 20-frame ramp
         func values(_ n: Int) -> [Double] {

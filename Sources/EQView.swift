@@ -8,7 +8,8 @@ struct EQView: View {
     /// true when hosted in the resizable pop-out window rather than the
     /// menu-bar panel (flexible layout, no pop-out button).
     var inWindow = false
-    @State private var presetManager = PresetManager()
+    /// Shared by all windows: each save writes the whole list.
+    let presetManager: PresetManager
     @State private var hintState = HintState()
     @State private var selectedBand: Int?
     @State private var keyMonitor: Any?
@@ -76,9 +77,6 @@ struct EQView: View {
             onWindow: { hostWindow = $0 },
             onVisibility: { engine.setHost($0, visible: $1) }))
         .onAppear {
-            engine.presetLookup = { [weak presetManager] id in
-                presetManager?.allPresets.first { $0.id == id }
-            }
             registerHotkeys()
             installKeyMonitor()
             outputDevices = AudioDeviceManager.outputDevices()
@@ -89,6 +87,10 @@ struct EQView: View {
         }
         .onChange(of: presetManager.customPresets.count) { _, _ in
             registerHotkeys()
+            // Another window may have deleted the selected one.
+            if !presetManager.allPresets.contains(where: { $0.id == selectedPresetID }) {
+                selectedPresetID = "flat"
+            }
         }
         .onChange(of: engine.activeBands.count) { _, _ in
             selectedBand = nil
@@ -507,7 +509,17 @@ struct EQView: View {
     private var presetSection: some View {
         HStack {
             Text("Preset").frame(width: 50, alignment: .leading)
-            Picker("", selection: $selectedPresetID) {
+            // Applied here, not in onChange: code also moves the selection, and
+            // must not replace the curve by doing so.
+            Picker("", selection: Binding(
+                get: { selectedPresetID },
+                set: { newID in
+                    selectedPresetID = newID
+                    if let preset = presetManager.allPresets.first(where: { $0.id == newID }) {
+                        engine.applyPreset(preset)
+                    }
+                }
+            )) {
                 ForEach(EQPreset.builtIn) { p in
                     Text(p.name).tag(p.id)
                 }
@@ -519,11 +531,6 @@ struct EQView: View {
                 }
             }
             .labelsHidden()
-            .onChange(of: selectedPresetID) { _, newID in
-                if let preset = presetManager.allPresets.first(where: { $0.id == newID }) {
-                    engine.applyPreset(preset)
-                }
-            }
 
             if presetEdited {
                 Circle()
@@ -594,7 +601,8 @@ struct EQView: View {
             .sheet(isPresented: $showingAutoEQPicker) {
                 AutoEQPickerView { name, parsed in
                     let preset = EQPreset(id: UUID().uuidString, name: name,
-                                          bands: parsed.bands, preamp: parsed.preamp)
+                                          bands: parsed.bands, preamp: parsed.preamp,
+                                          reference: parsed.referenceRate.map { ReferenceRateInfo(sampleRate: $0) })
                     presetManager.addImported(preset)
                     selectedPresetID = preset.id
                     engine.applyPreset(preset)

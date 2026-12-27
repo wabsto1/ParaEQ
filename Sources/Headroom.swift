@@ -212,15 +212,18 @@ struct AdaptiveTrim {
     /// The level being held.
     private(set) var gain: Double
     private var ramp: GainRamp
+    private let resetFrames: Int
 
     init(gain: Double, sampleRate: Double) {
         self.gain = gain
+        resetFrames = max(1, Int(sampleRate * GainRamp.seconds))
         ramp = GainRamp(gain, sampleRate: sampleRate, seconds: Self.rampSeconds)
     }
 
+    /// As fast as the preamp, which may be taking over this gain.
     mutating func reset(to gain: Double) {
         self.gain = gain
-        ramp.setTarget(gain)
+        ramp.setTarget(gain, frames: resetFrames)
     }
 
     /// With a ceiling of 0 it stops watching, but still finishes its ramp.
