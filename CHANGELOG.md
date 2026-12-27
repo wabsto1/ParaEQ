@@ -17,6 +17,18 @@
   The convolver now uses vectorized real FFTs: a 0.5 s stereo IR at 192 kHz
   takes about 3% of the available time instead of about 160%. GraphicEQ is
   cheaper too. Latency is unchanged.
+- Live EQ edits are now really smoothed. They were meant to be, but the filter
+  switched almost completely within one sample, which put a kink in the
+  waveform on bass edits. Volume, balance, preamp and per-app gain changes
+  glide over the same 20 ms.
+- A single invalid (NaN or infinite) sample from an app no longer silences
+  the EQ until restart.
+
+### Changed
+- The parametric EQ, preamp, balance, volume and app mixer now work in double
+  precision. Low bands at high sample rates were off by up to 0.3 dB for a
+  typical headphone profile at 192 kHz, and by several dB for very narrow
+  bass bands; they now match the response graph.
 
 ## 2.3.0 — 2026-07-09
 

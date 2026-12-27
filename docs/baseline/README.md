@@ -1,27 +1,42 @@
-# DSP baseline (Phase 0)
+# DSP measurements
 
-What the DSP chain does today, measured before any precision or headroom work.
-Full tables: [measurements.md](measurements.md).
+- [measurements.md](measurements.md): Phase 0, the chain before any precision or
+  headroom work. The findings below describe it. Kept for comparison.
+- [phase-1.md](phase-1.md): after moving the EQ and gains to double precision.
+
+## What Phase 1 changed
+
+| | Phase 0 | Phase 1 |
+|---|---|---|
+| Headphone profile, sweep residual at 48 / 192 kHz | −87 / −47 dBFS | −166 / −166 dBFS |
+| Narrow 20–40 Hz bands, 48 / 192 kHz | −57 / −32 dBFS | −168 / −168 dBFS |
+| 40 Hz, 0 → +6 dB edit: waveform bend at 48 / 192 kHz | 24× / 41× | 1× / 1× |
+| One NaN input sample | silences the EQ | one silent sample |
+| 15-band profile, p99 at 192 kHz | under 1% of the deadline | 0.8% |
+
+What remains is the rounding of the Float32 output, so findings 1, 5 and 7 are
+resolved. Very large bass edits still bend the waveform somewhat: 60 Hz from +12
+to −12 dB reaches 6×, down from 69× (48 kHz) and 355× (192 kHz). Edits now take
+up to 20 ms longer to settle. Findings 2, 3 and 4 are unchanged.
 
 ## Re-running it
 
 - `swift test --filter BaselineTests`: regression guards, a few seconds.
-- `bash scripts/baseline.sh`: rewrites `measurements.md` from a release build,
-  in about a minute. Run it with nothing else busy, or the timings are unreliable.
+- `bash scripts/baseline.sh docs/baseline/<name>.md`: writes the full tables from a
+  release build, in about a minute, and checks that rendering never allocates. Run it with nothing else busy, or the timings are unreliable.
 
 Neither needs an audio device or permission.
 
 ## How it works
 
-`OfflineChain` (in `Tests/ParaEQTests/Harness`) feeds buffers through the real
-stage classes in the order `AudioEngine.startIO()` uses. The glue between stages
-(preamp, Mid/Side, bypass, volume) is a copy, because the engine keeps it in a
-private closure: **change both together**. `ReferenceDSP` holds independent
+`OfflineChain` (in `Tests/ParaEQTests/Harness`) feeds buffers to `RenderChain`,
+the same code the engine's IOProc runs. (In Phase 0 the glue between stages was a
+copy.) `ReferenceDSP` holds independent
 double-precision versions to compare with; its EQ agrees with Apple's
 double-precision biquads to better than −215 dBFS. The references reuse the
 engine's filter coefficients, so they check how filters are run, not designed.
 
-## Environment
+## Phase 0 environment
 
 | | |
 |---|---|
@@ -32,7 +47,7 @@ engine's filter coefficients, so they check how filters are run, not designed.
 | Callback size | 512 frames |
 | Default added latency | 5 ms (limiter lookahead), also in bypass; an FIR stage adds 512 samples |
 
-## Findings
+## Phase 0 findings
 
 **1. Single-precision EQ loses accuracy at low frequencies and high rates.**
 For a typical headphone profile the sweep residual is −87 dBFS at 48 kHz and
@@ -58,7 +73,7 @@ below 20 Hz, and all gain from GraphicEQ or an imported IR.
 
 **5. One NaN or infinite input sample silences the EQ.** It stays in the filter
 memory, and output was still silent a second later. Bypass recovers.
-`testOneBadSampleDoesNotSilenceTheEQ` records this as an expected failure.
+*Fixed in Phase 1.*
 
 **6. Long impulse responses can overrun at high rates.** *Fixed after this
 baseline by the vectorized convolver: the 192 kHz case below now takes about 2%.*
@@ -74,6 +89,8 @@ profile has a p99 under 1% of the deadline up to 192 kHz.
 including small ones. A 40 Hz edit takes about 40 ms to settle and briefly bends the
 waveform 24× (48 kHz) to 41× (192 kHz) more sharply than the steady tone, though
 the bend itself is small (−78 and −96 dBFS). Whether it is audible was not tested.
+The cause, found in Phase 1: the smoothing setting passed to vDSP made it jump
+almost all the way in one sample. *Fixed in Phase 1.*
 
 ## Issues the proposal asked to reproduce
 

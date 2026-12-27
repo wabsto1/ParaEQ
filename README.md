@@ -91,7 +91,7 @@ System audio → global process tap (.mutedWhenTapped, own PID excluded)
                  → output buffers
 ```
 
-Filter math is RBJ Audio-EQ-Cookbook biquads run through `vDSP_biquadm` with per-sample coefficient ramping (glitch-free live edits). The response graph evaluates the same coefficients at the engine's actual sample rate.
+Filter math is RBJ Audio-EQ-Cookbook biquads run in double precision through `vDSP_biquadmD`, with live edits smoothed over 20 ms. The response graph evaluates the same coefficients at the engine's actual sample rate.
 
 ## Testing
 
