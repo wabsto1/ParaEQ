@@ -99,6 +99,9 @@ struct EQView: View {
         .onChange(of: engine.design) { _, newDesign in
             peakAbsDB = FrequencyResponse.peakAbsGainDB(for: engine.activeBands, design: newDesign)
         }
+        .onChange(of: engine.keptPreset) { _, kept in
+            if let kept { selectedPresetID = kept.id }
+        }
         .onChange(of: engine.deviceListGeneration) { _, _ in
             outputDevices = AudioDeviceManager.outputDevices()
         }
@@ -200,7 +203,7 @@ struct EQView: View {
         if key == "z", mods == .command { engine.undoEdit(); return true }
         if key == "z", mods == [.command, .shift] { engine.redoEdit(); return true }
         if key == "b", mods == .command, engine.isRunning {
-            engine.setBypassed(!engine.bypassed)
+            engine.toggleAB()
             return true
         }
         switch event.keyCode {
@@ -270,14 +273,25 @@ struct EQView: View {
             Spacer()
             if engine.isRunning {
                 Button {
-                    engine.setBypassed(!engine.bypassed)
+                    engine.toggleAB()
                 } label: {
-                    Text(engine.bypassed ? "Bypassed" : "A/B")
+                    Text(engine.comparison.map { $0.showingB ? "Side B" : "Side A" }
+                         ?? (engine.bypassed ? "Bypassed" : "A/B"))
                         .frame(width: 62)
                 }
-                .tint(engine.bypassed ? .orange : nil)
+                .tint(engine.bypassed || engine.comparison != nil ? .orange : nil)
                 .buttonStyle(.bordered)
-                .helpHint("A/B: skip the preamp, EQ, FIR and crossfeed. Volume, balance and output protection stay on, so levels can differ")
+                .helpHint(engine.comparison == nil
+                    ? "A/B: skip the preamp, EQ, FIR and crossfeed. Volume, balance and output protection stay on, so levels can differ (⌘B)"
+                    : "Switch between the two sides being compared (⌘B)")
+                Button {
+                    openWindow(id: "comparison")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Image(systemName: "square.split.2x1")
+                }
+                .buttonStyle(.borderless)
+                .helpHint("Compare two presets, or a preset with no EQ, at matched loudness")
             }
             Button(engine.isRunning ? "Stop" : "Start") {
                 if engine.isRunning { engine.stop(rememberOff: true) } else { engine.start() }
@@ -404,7 +418,7 @@ struct EQView: View {
                         .foregroundStyle(.orange)
                         .font(.caption)
                         .helpHint(String(format: "Preamp is %.1f dB too high for this curve: loud music can ", shortfall)
-                            + (engine.outputProtection == .limiter ? "trigger the limiter" : "clip"))
+                            + (engine.outputProtection == .none ? "clip" : "trigger the limiter"))
                 }
                 Group {
                     if engine.headroomMode == .adaptive {

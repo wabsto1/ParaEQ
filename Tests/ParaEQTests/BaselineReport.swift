@@ -11,7 +11,7 @@ final class BaselineReport: XCTestCase {
         guard let path = ProcessInfo.processInfo.environment["PARAEQ_BASELINE_OUT"] else {
             throw XCTSkip("set PARAEQ_BASELINE_OUT to write the baseline report")
         }
-        precision(); coefficientError(); otherStages(); latency(); liveEdits(); referenceRate(); headroom(); adaptive(); protection(); peaks(); recovery()
+        precision(); coefficientError(); otherStages(); latency(); liveEdits(); referenceRate(); headroom(); adaptive(); protection(); peaks(); truePeakEstimate(); comparisonMatch(); recovery()
         performance(); impulseResponseCost()
         try out.write(toFile: path, atomically: true, encoding: .utf8)
     }
@@ -104,10 +104,11 @@ final class BaselineReport: XCTestCase {
             rows.append(["\(Int(fs))", cell(delay { $0.sampleRate = fs; $0.limiter = false }),
                          cell(delay { $0.sampleRate = fs; $0.bypassed = true }),
                          cell(delay { $0.sampleRate = fs }),
+                         cell(delay { $0.sampleRate = fs; $0.truePeakCeilingDB = -1 }),
                          cell(delay { $0.sampleRate = fs; $0.impulseResponses = [[1]] })])
         }
         section("Added latency", "Samples from an input impulse to the output peak, excluding device and callback buffering.",
-                ["Rate", "EQ only (no limiter)", "Bypass", "Default (EQ + limiter)", "With FIR stage"], rows)
+                ["Rate", "EQ only (no limiter)", "Bypass", "Default (EQ + limiter)", "EQ + true-peak limiter", "Default with FIR stage"], rows)
     }
 
     private func liveEdits() {
@@ -241,19 +242,19 @@ final class BaselineReport: XCTestCase {
     private func protection() {
         var rows: [[String]] = []
         let noise = Signals.noise(amplitude: 0.9, count: 48000)
-        for (name, limiter) in [("Limiter", true), ("Off", false)] {
-            let c = chain { $0.limiter = limiter }
+        for (name, limiter, ceiling) in [("Limiter", true, nil), ("True peak, −1 dBTP", true, -1.0), ("Off", false, nil)] as [(String, Bool, Double?)] {
+            let c = chain { $0.limiter = limiter; $0.truePeakCeilingDB = ceiling }
             let y = c.run(noise, noise).l, delay = limiter ? Int(48000 * 0.005) : 0
             let same = zip(y[delay...], noise).allSatisfy { $0 == $1 }
             _ = c.time(frames: 512, count: 100, input: noise)
             let t = c.time(frames: 512, count: 1500, input: noise).sorted()
-            let over = chain { $0.limiter = limiter }
+            let over = chain { $0.limiter = limiter; $0.truePeakCeilingDB = ceiling }
             let loud = Signals.sine(1000, amplitude: 2, count: 48000, sampleRate: 48000)
             _ = over.run(loud, loud)
             rows.append([name, same ? "yes" : "no", "\(delay)", f(t[t.count / 2] * 1e6, 1), "\(over.levels.clipped)",
                          f(Metrics.dB(Double(over.levels.limiterGain)), 2)])
         }
-        section("Output protection", "Flat EQ at 48 kHz, noise peaking at −0.9 dBFS; the last two columns use a +6 dBFS sine for one second.",
+        section("Output protection", "Flat EQ at 48 kHz, noise with samples peaking at −0.9 dBFS (and true peaks over the true-peak ceiling); the last two columns use a +6 dBFS sine for one second.",
                 ["Protection", "Output identical to input", "Delay (samples)", "Median callback (µs)", "Samples cut off", "Limiter gain (dB)"], rows)
     }
 
@@ -261,8 +262,11 @@ final class BaselineReport: XCTestCase {
         var rows: [[String]] = []
         func row(_ name: String, _ x: [Float]) {
             let y = chain { _ in }.run(x, x).l, steady = Array(y[2400...])
+            let tp = chain { $0.truePeakCeilingDB = -1 }.run(x, x).l, steadyTP = Array(tp[2400...])
             rows.append([name, f(Metrics.dB(Metrics.peak(x)), 2), f(Metrics.dB(Metrics.truePeak(x)), 2),
-                         f(Metrics.dB(Metrics.peak(steady)), 2), f(Metrics.dB(Metrics.truePeak(steady)), 2)])
+                         f(Metrics.dB(Metrics.peak(steady)), 2), f(Metrics.dB(Metrics.truePeak(steady)), 2),
+                         f(Metrics.dB(Metrics.peak(steadyTP)), 2), f(Metrics.dB(Metrics.truePeak(steadyTP)), 2),
+                         f(Metrics.dB(Metrics.truePeak(steadyTP, half: 256, phases: 32)), 2)])
         }
         let fs = 48000.0, n = 24000
         row("1 kHz sine, +6 dBFS", Signals.sine(1000, amplitude: 2, count: n, sampleRate: fs))
@@ -270,8 +274,76 @@ final class BaselineReport: XCTestCase {
         row("11 kHz sine, 0 dBFS", Signals.sine(11000, amplitude: 1, count: n, sampleRate: fs, phase: 0.3))
         row("White noise, +6 dBFS", Signals.noise(amplitude: 2, count: n))
         row("1 kHz sine, −6 dBFS", Signals.sine(1000, amplitude: 0.5, count: n, sampleRate: fs))
-        section("Output peaks", "Flat EQ through the limiter at 48 kHz. True peak is 16× interpolated (dBTP).",
-                ["Signal", "Input sample peak", "Input true peak", "Output sample peak", "Output true peak"], rows)
+        section("Output peaks", "Flat EQ at 48 kHz through the default limiter and through the true-peak limiter set to −1 dBTP. "
+                + "True peak (dBTP) is 16× interpolated over ±64 samples; the last column uses a sharper filter, ±256 samples at 32×, "
+                + "which only matters for signals reaching up to half the sample rate.",
+                ["Signal", "Input sample peak", "Input true peak", "Limiter: sample peak", "Limiter: true peak",
+                 "True-peak limiter: sample peak", "True-peak limiter: true peak", "Same, sharper reference"], rows)
+    }
+
+    private func truePeakEstimate() {
+        let rows = [0.1, 0.25, 0.35, 0.4, 0.42, 0.45, 0.47, 0.48, 0.49].map { ratio -> [String] in
+            var low = Double.infinity, high = -Double.infinity
+            for k in 0..<32 {
+                let n = 4096, x = (0..<n).map { sin(2 * .pi * ratio * Double($0) + .pi * Double(k) / 32) }
+                let e = TruePeakEstimator()
+                var peaks = [Double](repeating: 0, count: n)
+                x.withUnsafeBufferPointer { x in peaks.withUnsafeMutableBufferPointer { p in
+                    for i in stride(from: 0, to: n, by: 512) {
+                        e.process(l: x.baseAddress! + i, r: x.baseAddress! + i, frames: 512, into: p.baseAddress! + i)
+                    }
+                } }
+                let error = Metrics.dB(peaks[512...].max()!)
+                (low, high) = (min(low, error), max(high, error))
+            }
+            return [f(ratio, 2), "\(Int((ratio * 44100).rounded()))", "\(Int((ratio * 48000).rounded()))",
+                    String(format: "%+.3f … %+.3f", low, high)]
+        }
+        section("True-peak estimate", "Error for sines, whose peak is known, over 32 starting phases (dB).",
+                ["Frequency ÷ rate", "Hz at 44.1 kHz", "Hz at 48 kHz", "Error"], rows)
+    }
+
+    /// Noise with a falling spectrum, roughly like music's.
+    private func music(_ seconds: Int, cutoff: Float) -> [Float] {
+        let white = Signals.noise(amplitude: 0.2, count: 48000 * seconds)
+        return zip(white, ReferenceDSP.biquads(white, bands: [Profiles.band(cutoff, 0, 0.5, .bwLowPass6)], sampleRate: 48000))
+            .map { Float(Double($0) * 0.2 + $1 * 2) }
+    }
+
+    private func comparisonMatch() {
+        var rows: [[String]] = []
+        let pairs: [(String, [EQBand], [EQBand])] = [
+            ("Bass Boost / Treble Boost", EQPreset.bassBoost.bands, EQPreset.trebleBoost.bands),
+            ("Bass Boost / headphone 10-band", EQPreset.bassBoost.bands, Profiles.headphone),
+            ("Flat / Vocal Clarity", Profiles.flat, EQPreset.vocalClarity.bands),
+        ]
+        for (name, a, b) in pairs {
+            for (material, cutoff) in [("dark", Float(200)), ("bright", 2000)] {
+                let x = music(8, cutoff: cutoff)
+                func loudness(_ showingB: Bool, _ matching: Bool) -> (Double, Double) {
+                    let c = chain { $0.limiter = false }
+                    func stages(_ bands: [EQBand]) -> (Comparison.Source, TonalStages.Settings) {
+                        var s = OfflineChain.Config(); s.bands = bands
+                        s.preampDB = -max(0, Headroom.peakGainDB(bands: bands, bandsB: bands, channelMode: .linked, crossfeed: .off,
+                                                                fir: nil, design: .init()))
+                        return (.stages(OfflineChain.stages(s)), OfflineChain.settings(s))
+                    }
+                    let (sa, ca) = stages(a), (sb, cb) = stages(b)
+                    let cmp = Comparison(a: sa, b: sb, liveLatency: 0, sampleRate: 48000,
+                                         controls: .init(showingB: showingB, matching: matching, a: ca, b: cb))
+                    c.chain.compare(cmp)
+                    var k = KWeighting(sampleRate: 48000)
+                    let y = c.run(x, x).l.map { k.process(Double($0)) }
+                    return (Metrics.dB(Metrics.rms(y[(4 * 48000)...])), cmp.reading.matchDB)
+                }
+                let off = loudness(true, false).0 - loudness(false, false).0
+                let (lb, match) = loudness(true, true), on = lb - loudness(false, true).0
+                rows.append([name, material, String(format: "%+.2f", off), String(format: "%+.2f", match), String(format: "%+.2f", on)])
+            }
+        }
+        section("A/B loudness matching", "K-weighted level of B relative to A over the last 4 of 8 seconds (dB), with automatic preamps. "
+                + "The material is noise with a falling spectrum, starting to fall at 200 Hz (dark) or 2 kHz (bright).",
+                ["A / B", "Material", "Difference without matching", "Correction found", "Difference left"], rows)
     }
 
     private func recovery() {
@@ -325,10 +397,22 @@ final class BaselineReport: XCTestCase {
             ("Everything, 0.5 s stereo IR", { $0.bands = Profiles.fifteenBand; $0.bandsB = Profiles.headphone; $0.midSide = true
                 $0.crossfeed = .chuMoy; $0.impulseResponses = [ir($0.sampleRate, 0.5), ir($0.sampleRate, 0.5)]; $0.volume = 0.5 }),
         ]
-        for (name, edit) in modes {
+        for (name, edit, comparing) in modes.map({ ($0.0, $0.1, false) }) + [
+            ("PEQ 15-band, true-peak limiter", { $0.bands = Profiles.fifteenBand; $0.truePeakCeilingDB = -1 }, false),
+            ("Comparing current 15-band with a preset", { $0.bands = Profiles.fifteenBand }, true),
+            ("Everything, comparing with a preset", modes[3].1, true),
+        ] {
             for fs in [48000.0, 96000, 192000] {
                 let frames = 512, budget = Double(frames) / fs
-                let c = chain { $0.sampleRate = fs; $0.spectrum = true; $0.preampDB = -6; edit(&$0) }
+                var config = OfflineChain.Config()
+                config.sampleRate = fs; config.spectrum = true; config.preampDB = -6
+                edit(&config)
+                let c = OfflineChain(config)!
+                if comparing {
+                    c.chain.compare(Comparison(a: .live, b: .stages(OfflineChain.stages(config)),
+                                               liveLatency: config.impulseResponses == nil ? 0 : FIRConvolver.blockSize,
+                                               sampleRate: fs, controls: .init()))
+                }
                 _ = c.time(frames: frames, count: 100, input: noise)
                 let t = c.time(frames: frames, count: 1500, input: noise).sorted()
                 func cell(_ s: Double) -> String { "\(f(s * 1e6, 0)) µs (\(f(s / budget * 100, 1))%)" }

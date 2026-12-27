@@ -109,8 +109,8 @@ final class RenderChainTests: XCTestCase {
     /// interleaved channels and runs past the end of the input.
     func testLongCallbacksAndOtherOutputLayouts() throws {
         let eq = try XCTUnwrap(BiquadEQ(bands: makeDefaultBands(), sampleRate: 48000))
-        let chain = RenderChain(eq: eq, limiter: nil, crossfeed: nil, convolver: nil, spectrum: nil,
-                                midSide: false, controls: .init())
+        let chain = RenderChain(tonal: TonalStages(eq: eq, convolver: nil, crossfeed: nil, midSide: false, settings: .init()),
+                                protection: .none, spectrum: nil, sampleRate: 48000, controls: .init())
         let frames = 10000, l = Signals.noise(amplitude: 0.25, count: frames), r = Signals.noise(amplitude: 0.5, count: frames, seed: 7)
         var planar = l + r
         var out = [Float](repeating: 9, count: (frames + 10) * 6)
@@ -177,28 +177,38 @@ final class RenderChainTests: XCTestCase {
         #else
         XCTAssertGreaterThan(try countAllocations { _ = [Int](repeating: allocationCount, count: 1000).shuffled() }, 0,
                              "the counter must work")
-        let c = try chain {
-            $0.bands = Profiles.headphone; $0.bandsB = Profiles.headphone; $0.midSide = true
-            $0.crossfeed = .chuMoy; $0.impulseResponses = [Signals.ir(amplitude: 0.01, count: 30000)]
-            $0.spectrum = true; $0.adaptiveCeiling = 0.5
-        }
+        var config = OfflineChain.Config()
+        config.bands = Profiles.headphone; config.bandsB = Profiles.headphone; config.midSide = true
+        config.crossfeed = .chuMoy; config.impulseResponses = [Signals.ir(amplitude: 0.01, count: 30000)]
+        config.spectrum = true; config.adaptiveCeiling = 0.5
         let x = Signals.noise(amplitude: 0.9, count: 512)
         let l = UnsafeMutablePointer<Float>.allocate(capacity: 512), r = UnsafeMutablePointer<Float>.allocate(capacity: 512)
         defer { l.deallocate(); r.deallocate() }
-        var total = 0
-        for i in 0..<40 {
-            if i % 10 == 5 {        // edits arrive from the main thread, uncounted
-                c.eq.update(bandsA: Profiles.headphone.reversed(), bandsB: Profiles.headphone, referenceRate: 96000)
-                c.controls.volume = Double(i) / 40
-                c.controls.appGains[0] = 0.5
-                c.controls.measure = i > 20 ? 1 : 0
-                c.controls.trimResets += 1
+        for truePeak in [nil, -1.0] {
+            config.truePeakCeilingDB = truePeak
+            let c = try XCTUnwrap(OfflineChain(config))
+            var total = 0
+            for i in 0..<80 {
+                if i % 10 == 5 {        // edits arrive from the main thread, uncounted
+                    c.eq.update(bandsA: Profiles.headphone.reversed(), bandsB: Profiles.headphone, referenceRate: 96000)
+                    c.controls.volume = Double(i) / 80
+                    c.controls.appGains[0] = 0.5
+                    c.controls.measure = i > 50 ? 1 : 0
+                    c.controls.trimResets += 1
+                    c.controls.truePeakCeiling = 0.8
+                }
+                // A comparison starts, is replaced and ends.
+                if i == 10 || i == 40 {
+                    c.chain.compare(Comparison(a: .live, b: .stages(OfflineChain.stages(config)), liveLatency: 512,
+                                               sampleRate: 48000, controls: .init(showingB: i == 40)))
+                }
+                if i == 60 { c.chain.compare(nil) }
+                total += try countAllocations {
+                    c.render(inL: x, inR: x, toL: l, toR: r, frames: 512)
+                }
             }
-            total += try countAllocations {
-                c.render(inL: x, inR: x, toL: l, toR: r, frames: 512)
-            }
+            XCTAssertEqual(total, 0)
         }
-        XCTAssertEqual(total, 0)
         #endif
     }
 }

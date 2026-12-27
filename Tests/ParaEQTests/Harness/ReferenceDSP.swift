@@ -149,25 +149,23 @@ enum Metrics {
 
     static func peak(_ x: [Float]) -> Double { Double(x.map(abs).max() ?? 0) }
 
-    /// Highest reconstructed level between samples: 16× windowed-sinc
-    /// interpolation (Blackman, ±64 samples). An offline yardstick, not a
-    /// BS.1770 meter. Skips the edges, where the window is incomplete.
-    static func truePeak(_ x: [Float]) -> Double {
-        let half = 64, phases = 16
-        var best = peak(x)
-        x.withUnsafeBufferPointer { x in
-            for p in 1..<phases {
-                let frac = Double(p) / Double(phases)
-                let h = (-half + 1...half).map { k -> Double in
-                    let t = Double(k) - frac, u = t / Double(half)
-                    return sin(.pi * t) / (.pi * t) * (0.42 + 0.5 * cos(.pi * u) + 0.08 * cos(2 * .pi * u))
-                }
-                for i in stride(from: half, to: x.count - half, by: 1) {
-                    var v = 0.0
-                    for j in 0..<h.count { v += h[j] * Double(x[i - half + 1 + j]) }
-                    best = max(best, abs(v))
-                }
+    /// Highest reconstructed level between samples: windowed-sinc
+    /// interpolation (Blackman, ±`half` samples) at `phases` points per
+    /// sample. An offline yardstick, not a BS.1770 meter. Skips the edges,
+    /// where the window is incomplete.
+    static func truePeak(_ x: [some BinaryFloatingPoint], half: Int = 64, phases: Int = 16) -> Double {
+        let x = x.map { Double($0) }
+        guard x.count > 2 * half else { return x.map(abs).max() ?? 0 }
+        var best = x.map(abs).max()!
+        var y = [Double](repeating: 0, count: x.count - 2 * half + 1)
+        for p in 1..<phases {
+            let frac = Double(p) / Double(phases)
+            let h = (-half + 1...half).map { k -> Double in
+                let t = Double(k) - frac, u = t / Double(half)
+                return sin(.pi * t) / (.pi * t) * (0.42 + 0.5 * cos(.pi * u) + 0.08 * cos(2 * .pi * u))
             }
+            vDSP_convD(x, 1, h, 1, &y, 1, vDSP_Length(y.count), vDSP_Length(h.count))
+            best = max(best, vDSP.maximumMagnitude(y))
         }
         return best
     }

@@ -141,7 +141,8 @@ final class AppMixerPolicyTests: XCTestCase {
 
     // Wall-clock base: AppMixer stamps grace deadlines with Date(), so the
     // test's reference time must be the real clock, not a fixed epoch.
-    private let t0 = Date()
+    // Lazy: XCTest creates every test up front, which can be seconds before it runs.
+    private lazy var t0 = Date()
     private func app(_ id: String, objects: [AudioObjectID] = [42],
                      playing: Bool = true) -> AudioApp {
         AudioApp(bundleID: id, name: id, objectIDs: objects, isPlaying: playing)

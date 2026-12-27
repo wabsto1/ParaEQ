@@ -44,11 +44,28 @@ struct HeadroomSettingsView: View {
             switch engine.outputProtection {
             case .limiter:
                 note("Turns peaks down smoothly. Adds 5 ms of latency, also during A/B bypass.")
+            case .truePeak:
+                row("Ceiling") {
+                    Stepper(value: Binding(
+                        get: { engine.truePeakCeilingDB },
+                        set: { engine.setTruePeakCeiling($0) }
+                    ), in: TruePeakLimiter.ceilingRange, step: 0.5) {
+                        Text(String(format: "%.1f dBTP", engine.truePeakCeilingDB)).monospacedDigit()
+                    }
+                }
+                if engine.isRunning { TruePeakView(engine: engine) }
+                note("Also limits peaks between samples, which can overload a converter or a lossy encoder. An estimate, not a certified meter. Uses a little more CPU than Limiter.")
             case .none:
                 Label("Nothing holds back peaks: any over full scale are cut off and distort. No added latency.",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if engine.isRunning {
+                row("Added latency") {
+                    Text(String(format: "%.1f ms", engine.latencyMs)).monospacedDigit()
+                }
             }
 
             Divider()

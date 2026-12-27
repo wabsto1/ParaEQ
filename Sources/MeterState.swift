@@ -36,6 +36,9 @@ struct GainMeter {
     struct Reading: Equatable {
         /// Highest level before output protection in the last seconds, dBFS.
         var demandDB = GainMeter.silenceDB
+        /// Highest true peak entering and leaving the true-peak limiter in the
+        /// last seconds, dBTP. Not measured in other modes.
+        var truePeakInDB = GainMeter.silenceDB, truePeakOutDB = GainMeter.silenceDB
         /// How far the limiter is turning down, 0 or negative.
         var limitingDB = 0.0
         /// Samples over full scale were cut off moments ago.
@@ -51,7 +54,7 @@ struct GainMeter {
     private(set) var reading = Reading()
     /// Samples cut off since the engine started.
     private(set) var clippedSamples = 0
-    private var demandAge = 0
+    private var demandAge = 0, truePeakInAge = 0, truePeakOutAge = 0
     private var clipAge = 0
 
     mutating func update(_ levels: RenderChain.Levels) {
@@ -59,12 +62,16 @@ struct GainMeter {
         func dB(_ x: Float) -> Double {
             x > 0 ? max((200 * log10(Double(x))).rounded() / 10, Self.silenceDB) : Self.silenceDB
         }
-        let demand = dB(levels.demand)
-        demandAge += 1
-        if demand >= reading.demandDB || demandAge > Self.demandHoldTicks {
-            reading.demandDB = demand
-            demandAge = 0
+        func hold(_ held: inout Double, _ age: inout Int, _ new: Double) {
+            age += 1
+            if new >= held || age > Self.demandHoldTicks {
+                held = new
+                age = 0
+            }
         }
+        hold(&reading.demandDB, &demandAge, dB(levels.demand))
+        hold(&reading.truePeakInDB, &truePeakInAge, dB(levels.truePeakIn))
+        hold(&reading.truePeakOutDB, &truePeakOutAge, dB(levels.truePeakOut))
         // Down at once, back over about a second.
         let recovered = reading.limitingDB * 0.9
         reading.limitingDB = min(dB(levels.limiterGain), recovered > -0.1 ? 0 : (recovered * 10).rounded(.up) / 10)

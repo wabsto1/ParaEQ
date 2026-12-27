@@ -5,6 +5,32 @@
 - [phase-1.md](phase-1.md): after moving the EQ and gains to double precision.
 - [phase-2.md](phase-2.md): after moving everything else, and fixing IR conversion.
 - [phase-3.md](phase-3.md): reference-rate design, headroom and output protection.
+- [phase-4.md](phase-4.md): true-peak protection and loudness-matched comparison.
+
+## What Phase 4 changed
+
+| | Default limiter | True-peak limiter, −1 dBTP |
+|---|---|---|
+| 12 kHz sine at 45°, true peak out | +2.28 dBTP | −1.00 dBTP |
+| White noise at +6 dBFS, true peak out | +5.17 dBTP | −1.00 dBTP (−0.76 with a sharper reference) |
+| Added latency, 44.1 kHz and up | 5 ms | 5 ms |
+| Flat EQ, median callback | 14 µs | 43 µs |
+
+| | Without matching | With matching |
+|---|---|---|
+| Loudness difference between A and B, worst of six cases | 3.7 dB | 0.05 dB |
+
+Defaults are unchanged, and so is their latency. A 15-band profile takes 18 µs per
+callback instead of 17 (0.7% of the deadline at 192 kHz), and 36 µs while comparing.
+
+The limiter aims for at most 0.1 dB over the ceiling. The 16× reference over ±64
+samples confirms that for every test signal. For sound reaching right up to half the
+sample rate, true peak depends on the filter that reconstructs it: a sharper reference
+finds white noise 0.24 dB over here, and up to 0.34 dB at other rates. Music has next
+to nothing there. Matching was measured on noise shaped like music, with K-weighting,
+the same measure it uses. How well it agrees with listeners was not tested.
+
+Finding 3 is resolved for those who choose True Peak; the default still limits samples.
 
 ## What Phase 3 changed
 
@@ -107,7 +133,7 @@ better at 48 kHz). Converting them would gain little. *Converted in Phase 2.*
 
 **3. The limiter does not stop peaks between samples.** Output samples stay at or
 below −0.13 dBFS, but the reconstructed signal reached +2.3 dBTP on a 12 kHz sine
-and +5.2 dBTP on loud noise.
+and +5.2 dBTP on loud noise. *Optional fix in Phase 4.*
 
 **4. Auto-preamp misses some boost.** *Fixed in Phase 3.* It covers ordinary profiles to within
 0.03 dB. It misses 1 dB on a very narrow band (Q 30), nearly all of a band centred
