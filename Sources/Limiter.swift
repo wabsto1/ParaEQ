@@ -10,28 +10,28 @@ import Foundation
 
 final class Limiter {
     private let lookahead: Int
-    private let ceiling: Float
-    private let releaseCoef: Float
+    private let ceiling: Double
+    private let releaseCoef: Double
 
-    private let delayL: UnsafeMutablePointer<Float>
-    private let delayR: UnsafeMutablePointer<Float>
+    private let delayL: UnsafeMutablePointer<Double>
+    private let delayR: UnsafeMutablePointer<Double>
     private var delayIdx = 0
 
     // Monotonic deque over the lookahead window for sliding minimum gain.
     private let dequeIdx: UnsafeMutablePointer<Int>
-    private let dequeVal: UnsafeMutablePointer<Float>
+    private let dequeVal: UnsafeMutablePointer<Double>
     private let dequeCap: Int
     private var dqHead = 0
     private var dqCount = 0
 
-    private var envelope: Float = 1.0
+    private var envelope: Double = 1.0
     private var sampleCounter = 0
 
     init(sampleRate: Double, lookaheadMs: Double = 5, releaseMs: Double = 60,
-         ceiling: Float = 0.985) {
+         ceiling: Double = 0.985) {
         lookahead = max(1, Int(sampleRate * lookaheadMs / 1000))
         self.ceiling = ceiling
-        releaseCoef = Float(1.0 - exp(-1.0 / (releaseMs / 1000 * sampleRate)))
+        releaseCoef = 1.0 - exp(-1.0 / (releaseMs / 1000 * sampleRate))
         delayL = .allocate(capacity: lookahead)
         delayL.initialize(repeating: 0, count: lookahead)
         delayR = .allocate(capacity: lookahead)
@@ -51,7 +51,7 @@ final class Limiter {
     }
 
     /// Process planar stereo in place.
-    func process(l: UnsafeMutablePointer<Float>, r: UnsafeMutablePointer<Float>,
+    func process(l: UnsafeMutablePointer<Double>, r: UnsafeMutablePointer<Double>,
                  frames: Int) {
         for i in 0..<frames {
             let inL = l[i]
@@ -59,7 +59,7 @@ final class Limiter {
 
             // Target gain for this incoming sample
             let peak = max(abs(inL), abs(inR))
-            let target: Float = peak > ceiling ? ceiling / peak : 1.0
+            let target: Double = peak > ceiling ? ceiling / peak : 1.0
 
             // Sliding-window minimum: drop expired head, keep deque increasing.
             // An entry pushed at iteration t constrains outputs up to and

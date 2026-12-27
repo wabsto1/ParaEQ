@@ -77,10 +77,10 @@ final class SpectrumTap {
         preWritePtr.pointee = idx
     }
 
-    func writePost(l: UnsafePointer<Float>, r: UnsafePointer<Float>, frames: Int) {
+    func writePost(l: UnsafePointer<Double>, r: UnsafePointer<Double>, frames: Int) {
         var idx = postWritePtr.pointee
         for f in 0..<frames {
-            postRing[idx & mask] = 0.5 * (l[f] + r[f])
+            postRing[idx & mask] = Float(0.5 * (l[f] + r[f]))
             idx &+= 1
         }
         postWritePtr.pointee = idx

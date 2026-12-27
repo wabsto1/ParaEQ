@@ -45,8 +45,8 @@ enum MeasureChannel: Float {
 
 // MARK: - Realtime context (no allocation on the IO thread)
 
-/// Shared with the aggregate-device IOProc, which runs the chain on the tap
-/// input and copies the result to the device output buffers.
+/// Shared with the aggregate-device IOProc, which runs the chain from the tap
+/// input to the device output buffers.
 private final class IOCtx {
     let chain: RenderChain
     let peakLPtr: UnsafeMutablePointer<Float>
@@ -124,7 +124,7 @@ final class AudioEngine {
     @ObservationIgnored private var spectrumTap: SpectrumTap?
     /// Last engine-rate conversion of `impulseResponse`, so restarts at an
     /// unchanged rate skip the resampling.
-    @ObservationIgnored private var convertedIR: (sampleRate: Double, taps: [[Float]])?
+    @ObservationIgnored private var convertedIR: (sampleRate: Double, taps: [[Double]], wasCut: Bool)?
     @ObservationIgnored private let spectrumFreqs =
         FrequencyResponse.logFrequencies(count: 120)
     @ObservationIgnored private var history: EditHistory<EQEditState>!
@@ -230,6 +230,9 @@ final class AudioEngine {
             // the aggregate must exist first. Auto-preamp evaluates the
             // response at that rate too.
             try createAggregate(outputUID: output.uid)
+            guard AudioDeviceManager.usesFloat32Streams(aggregateID) else {
+                throw EngineError.unsupportedFormat
+            }
             let sampleRate = AudioDeviceManager.processingSampleRate(
                 aggregate: AudioDeviceManager.nominalSampleRate(aggregateID),
                 tap: tapFormat.mSampleRate)
@@ -426,14 +429,8 @@ final class AudioEngine {
         // FIR stage: explicit IR wins; otherwise GraphicEQ curve if set.
         var convolver: FIRConvolver?
         if let ir = impulseResponse {
-            do {
-                let taps = try engineTaps(for: ir, sampleRate: biquad!.sampleRate)
-                convolver = FIRConvolver(impulseResponses: taps)
-            } catch {
-                // Run without the IR rather than with a wrong-rate filter.
-                errorMessage = "IR disabled: \(error.localizedDescription)"
-                EngineLog.log("IR conversion failed, running without it: \(error)")
-            }
+            convolver = FIRConvolver(impulseResponses: engineTaps(for: ir, sampleRate: biquad!.sampleRate))
+            if convolver == nil { errorMessage = "IR disabled: not enough memory" }
         } else if let nodes = graphicEQNodes, !nodes.isEmpty {
             let fir = MinPhaseFIR.design(nodes: nodes, sampleRate: biquad!.sampleRate)
             convolver = FIRConvolver(impulseResponses: [fir])
@@ -458,52 +455,27 @@ final class AudioEngine {
             let c = um.takeUnretainedValue()
             c.callbackCount &+= 1
 
-            // 1. Tap input → DSP → limited stereo pair (see RenderChain).
-            let inABL = UnsafeMutableAudioBufferListPointer(
-                UnsafeMutablePointer(mutating: inInputData))
-            let frames = c.chain.render(input: inABL)
-            guard frames > 0 else { return }
-            let srcL = c.chain.outL
-            let srcR = c.chain.outR
-
-            // 2. Peaks + copy to device output buffers.
-            var peakL = c.peakLPtr.pointee
-            var peakR = c.peakRPtr.pointee
-            let outABL = UnsafeMutableAudioBufferListPointer(outOutputData)
-            var outChannel = 0
-            for buf in outABL {
-                let n = max(Int(buf.mNumberChannels), 1)
-                guard let data = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
-                let outFrames = Int(buf.mDataByteSize) / (n * 4)
-                for ch in 0..<n {
-                    let left = outChannel % 2 == 0
-                    let src = left ? srcL : srcR
-                    let count = min(outFrames, frames)
-                    var peak = left ? peakL : peakR
-                    for f in 0..<count {
-                        let x = src[f]
-                        data[f * n + ch] = x
-                        let a = x < 0 ? -x : x
-                        if a > peak { peak = a }
-                    }
-                    for f in count..<outFrames { data[f * n + ch] = 0 }
-                    if left { peakL = peak } else { peakR = peak }
-                    outChannel += 1
-                }
-            }
-            c.peakLPtr.pointee = peakL
-            c.peakRPtr.pointee = peakR
+            let (peakL, peakR) = c.chain.render(
+                input: UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData)),
+                output: UnsafeMutableAudioBufferListPointer(outOutputData))
+            // The meter timer resets these; keep the highest until it does.
+            c.peakLPtr.pointee = max(c.peakLPtr.pointee, peakL)
+            c.peakRPtr.pointee = max(c.peakRPtr.pointee, peakR)
         })
         try check(AudioDeviceStart(aggregateID, procID))
     }
 
-    private func engineTaps(for ir: ImpulseResponse, sampleRate: Double) throws -> [[Float]] {
-        if let cached = convertedIR, cached.sampleRate == sampleRate { return cached.taps }
-        let taps = try IRLoader.taps(for: ir, targetSampleRate: sampleRate)
-        convertedIR = (sampleRate, taps)
-        EngineLog.log(String(format: "IR converted %.0f → %.0f Hz (%d taps)",
-                             ir.sampleRate, sampleRate, taps[0].count))
-        return taps
+    private func engineTaps(for ir: ImpulseResponse, sampleRate: Double) -> [[Double]] {
+        if convertedIR?.sampleRate != sampleRate {
+            let (taps, wasCut) = IRLoader.taps(for: ir, targetSampleRate: sampleRate)
+            convertedIR = (sampleRate, taps, wasCut)
+            EngineLog.log(String(format: "IR converted %.0f → %.0f Hz (%d taps)%@",
+                                 ir.sampleRate, sampleRate, taps[0].count, wasCut ? ", cut short" : ""))
+        }
+        if convertedIR!.wasCut {
+            errorMessage = String(format: "IR is too long: only its first %g s are used", IRLoader.maxSeconds)
+        }
+        return convertedIR!.taps
     }
 
     // MARK: - Device-change handling
@@ -1083,6 +1055,7 @@ final class AudioEngine {
     enum EngineError: LocalizedError {
         case noAudioUnit
         case noOutputDevice
+        case unsupportedFormat
         case tapDenied(OSStatus)
         case osStatus(OSStatus)
 
@@ -1090,6 +1063,7 @@ final class AudioEngine {
             switch self {
             case .noAudioUnit: "Could not create EQ processor"
             case .noOutputDevice: "No output device available"
+            case .unsupportedFormat: "This output device uses an audio format ParaEQ does not support"
             case .tapDenied(let s):
                 "Could not tap system audio (error \(s)). Check System Settings → "
                 + "Privacy & Security → Screen & System Audio Recording."

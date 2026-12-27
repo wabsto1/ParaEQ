@@ -36,7 +36,7 @@ final class BaselineTests: XCTestCase {
     func testCallbackSizeDoesNotChangeTheOutput() throws {
         let l = Signals.noise(amplitude: 0.3, count: 12000)
         let r = Signals.noise(amplitude: 0.3, count: 12000, seed: 7)
-        var ir = Signals.noise(amplitude: 0.05, count: 1300, seed: 3)
+        var ir = Signals.ir(amplitude: 0.05, count: 1300)
         ir[0] = 0.8
         func render(_ blocks: [Int]) throws -> (l: [Float], r: [Float]) {
             try chain {
@@ -45,7 +45,7 @@ final class BaselineTests: XCTestCase {
             }.run(l, r, blocks: blocks)
         }
         let base = try render([512])
-        for blocks in [[64], [4096], [511, 37, 480, 1000]] {
+        for blocks in [[64], [4096], [511, 37, 480, 1000], [10000]] {
             let y = try render(blocks)
             XCTAssertTrue(y.l == base.l && y.r == base.r, "\(blocks)")
         }
@@ -95,44 +95,64 @@ final class BaselineTests: XCTestCase {
         XCTAssertLessThan(Metrics.residualDB(y.r, zip(m, s).map { $0 - $1 }), -140)
     }
 
-    /// Run alone: in the full chain the EQ's rounding would hide theirs.
-    func testConvolverAndCrossfeedMatchReferences() throws {
+    /// Run alone, before the Float32 output rounding that would hide theirs.
+    func testConvolverCrossfeedAndLimiterMatchReferences() throws {
         let l = Signals.noise(amplitude: 0.25, count: 9600)
         let r = Signals.noise(amplitude: 0.25, count: 9600, seed: 7)
-        let ir = Signals.noise(amplitude: 0.05, count: 1300, seed: 3)
+        let ir = Signals.ir(amplitude: 0.05, count: 1300)
         let fir = try XCTUnwrap(FIRConvolver(impulseResponses: [ir]))
         let conv = OfflineChain.runStage(l, r, fir.process)
-        XCTAssertLessThan(Metrics.residualDB(conv.l, ReferenceDSP.convolve(l, ir, latency: fir.latency)), -140)
+        XCTAssertLessThan(Metrics.residualDB(conv.l, ReferenceDSP.convolve(l, ir, latency: fir.latency)), -280)
 
         for (mode, cutoff) in [(CrossfeedMode.chuMoy, Float(700)), (.janMeier, 650)] {
             let y = OfflineChain.runStage(l, r, Crossfeed(mode: mode, sampleRate: 48000).process)
             let ref = ReferenceDSP.crossfeed(l, r, cutoff: cutoff, sampleRate: 48000)
-            XCTAssertLessThan(Metrics.residualDB(y.l, ref.l), -130, "\(mode)")
-            XCTAssertLessThan(Metrics.residualDB(y.r, ref.r), -130, "\(mode)")
+            XCTAssertLessThan(Metrics.residualDB(y.l, ref.l), -280, "\(mode)")
+            XCTAssertLessThan(Metrics.residualDB(y.r, ref.r), -280, "\(mode)")
         }
+
+        let loudL = Signals.noise(amplitude: 2, count: 9600), quietR = Signals.noise(amplitude: 0.5, count: 9600, seed: 7)
+        let y = OfflineChain.runStage(loudL, quietR, Limiter(sampleRate: 48000).process)
+        let ref = ReferenceDSP.limiter(loudL, quietR, sampleRate: 48000)
+        XCTAssertLessThan(Metrics.residualDB(y.l, ref.l), -280)
+        XCTAssertLessThan(Metrics.residualDB(y.r, ref.r), -280)
     }
 
-    /// Different long IRs per channel, through uneven callback sizes.
+    /// Every stage at once: nothing but the output format's rounding is left.
+    func testWholeChainStaysInDoublePrecision() throws {
+        let l = Signals.noise(amplitude: 0.1, count: 24000), r = Signals.noise(amplitude: 0.1, count: 24000, seed: 7)
+        let ir = Signals.ir(amplitude: 0.01, count: 2000)
+        let y = try chain {
+            $0.bands = Profiles.headphone; $0.preampDB = -6; $0.volume = 0.8
+            $0.impulseResponses = [ir]; $0.crossfeed = .chuMoy; $0.limiter = false
+        }.run(l, r)
+        func filtered(_ x: [Float]) -> [Double] {
+            ReferenceDSP.convolve(ReferenceDSP.biquads(x, bands: Profiles.headphone, sampleRate: 48000), ir, latency: 512)
+        }
+        let ref = ReferenceDSP.crossfeed(filtered(l), filtered(r), cutoff: 700, sampleRate: 48000)
+        let gain = pow(10, -6.0 / 20) * 0.8
+        XCTAssertLessThan(Metrics.residualDB(y.l, ref.l.map { $0 * gain }), -160)
+        XCTAssertLessThan(Metrics.residualDB(y.r, ref.r.map { $0 * gain }), -160)
+    }
+
+    /// Different long IRs per channel, through uneven callback sizes. Lengths
+    /// sit around 16,384 taps, where the larger tail blocks take over.
     func testLongStereoImpulseResponsesMatchReference() throws {
-        let l = Signals.noise(amplitude: 0.25, count: 12000)
-        let r = Signals.noise(amplitude: 0.25, count: 12000, seed: 7)
-        let irL = Signals.noise(amplitude: 0.02, count: 5000, seed: 3)
-        let irR = Signals.noise(amplitude: 0.02, count: 3000, seed: 5)
-        let refL = ReferenceDSP.convolve(l, irL, latency: 512)
-        let refR = ReferenceDSP.convolve(r, irR, latency: 512)
-        for block in [512, 97, 4096] {
+        let l = Signals.noise(amplitude: 0.25, count: 60000)
+        let r = Signals.noise(amplitude: 0.25, count: 60000, seed: 7)
+        for (countL, countR, block) in [(16384, 3000, 512), (16385, 16384, 97), (45000, 20000, 4096)] {
+            let irL = Signals.ir(amplitude: 0.01, count: countL), irR = Signals.ir(amplitude: 0.01, count: countR, seed: 5)
             let fir = try XCTUnwrap(FIRConvolver(impulseResponses: [irL, irR]))
             let y = OfflineChain.runStage(l, r, block: block, fir.process)
-            XCTAssertLessThan(Metrics.residualDB(y.l, refL), -135)
-            XCTAssertLessThan(Metrics.residualDB(y.r, refR), -135)
+            XCTAssertLessThan(Metrics.residualDB(y.l, ReferenceDSP.convolve(l, irL, latency: 512)), -270, "\(countL)")
+            XCTAssertLessThan(Metrics.residualDB(y.r, ReferenceDSP.convolve(r, irR, latency: 512)), -270, "\(countR)")
         }
     }
 
-    /// The longest IR at 192 kHz must leave most of the time free. The
-    /// original scalar version needed about twice the time available even in
-    /// a release build; this takes a few percent, so the limit is loose.
+    /// The longest IR at 192 kHz must leave most of the time free. This takes
+    /// a few percent in a release build, so the limit is loose.
     func testLongestImpulseResponseKeepsUpAt192kHz() throws {
-        let ir = Signals.noise(amplitude: 0.001, count: FIRConvolver.maxTaps, seed: 3)
+        let ir = Signals.ir(amplitude: 0.001, count: Int(192_000 * IRLoader.maxSeconds))
         let x = Signals.noise(amplitude: 0.25, count: 96000)
         let fir = try XCTUnwrap(FIRConvolver(impulseResponses: [ir]))
         let time = ContinuousClock().measure { _ = OfflineChain.runStage(x, x, fir.process) }

@@ -15,12 +15,13 @@ enum InputStaging {
     /// each subsequent stereo pair (exception tap i) scaled by appGains[i].
     /// The caller advances the ramps afterwards.
     /// Realtime-safe: no allocation, no locks. Returns frames staged
-    /// (from the global pair, clamped to maxFrames).
+    /// (from the global pair, starting at frame `offset`, clamped to maxFrames).
     static func stage(
         inABL: UnsafeMutableAudioBufferListPointer,
         stageL: UnsafeMutablePointer<Double>,
         stageR: UnsafeMutablePointer<Double>,
         appGains: UnsafePointer<GainRamp>,
+        from offset: Int = 0,
         maxFrames: Int
     ) -> Int {
         var frames = 0
@@ -28,16 +29,16 @@ enum InputStaging {
         for buf in inABL {
             let n = max(Int(buf.mNumberChannels), 1)
             guard let data = buf.mData?.assumingMemoryBound(to: Float.self) else { continue }
-            let bufFrames = min(Int(buf.mDataByteSize) / (n * 4), maxFrames)
+            let bufFrames = min(max(Int(buf.mDataByteSize) / (n * 4) - offset, 0), maxFrames)
             for ch in 0..<n {
                 let pair = channel / 2
                 let dst = channel % 2 == 0 ? stageL : stageR
                 if pair == 0 {
-                    for f in 0..<bufFrames { dst[f] = finite(data[f * n + ch]) }
+                    for f in 0..<bufFrames { dst[f] = finite(data[(offset + f) * n + ch]) }
                     frames = max(frames, bufFrames)
                 } else if pair - 1 < RenderChain.appSlots, !appGains[pair - 1].isSilent {
                     appGains[pair - 1].forEach(min(bufFrames, frames)) { f, gain in
-                        dst[f] += gain * finite(data[f * n + ch])
+                        dst[f] += gain * finite(data[(offset + f) * n + ch])
                     }
                 }
                 channel += 1

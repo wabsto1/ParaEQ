@@ -13,7 +13,7 @@ final class OfflineChain {
         var volume = 1.0
         var balance = 0.0
         var crossfeed: CrossfeedMode = .off
-        var impulseResponses: [[Float]]?
+        var impulseResponses: [[Double]]?
         var bypassed = false
         /// The engine always limits; off isolates the stages before it.
         var limiter = true
@@ -27,7 +27,9 @@ final class OfflineChain {
     var controls: RenderChain.Controls { didSet { chain.post(controls) } }
     private let chain: RenderChain
     private let interleaved: UnsafeMutablePointer<Float>
-    private let input: UnsafeMutableAudioBufferListPointer
+    private let input, output: UnsafeMutableAudioBufferListPointer
+    /// Larger than the chain's own slices, to test long callbacks.
+    static let maxFrames = 3 * RenderChain.maxFrames
 
     init?(_ config: Config) {
         guard let eq = BiquadEQ(bandsA: config.bands, bandsB: config.bandsB,
@@ -43,14 +45,16 @@ final class OfflineChain {
             convolver: config.impulseResponses.flatMap { FIRConvolver(impulseResponses: $0) },
             spectrum: config.spectrum ? SpectrumTap(sampleRate: config.sampleRate) : nil,
             midSide: config.midSide, controls: controls)
-        interleaved = .allocate(capacity: chain.maxFrames * 2)
-        interleaved.initialize(repeating: 0, count: chain.maxFrames * 2)
+        interleaved = .allocate(capacity: Self.maxFrames * 2)
+        interleaved.initialize(repeating: 0, count: Self.maxFrames * 2)
         input = AudioBufferList.allocate(maximumBuffers: 1)
+        output = AudioBufferList.allocate(maximumBuffers: 2)
     }
 
     deinit {
         interleaved.deallocate()
         free(input.unsafeMutablePointer)
+        free(output.unsafeMutablePointer)
     }
 
     /// One callback's worth of audio.
@@ -63,20 +67,20 @@ final class OfflineChain {
         }
         input[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 8),
                                mData: interleaved)
+        output[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: toL)
+        output[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: toR)
         process()
-        toL.update(from: chain.outL, count: frames)
-        toR.update(from: chain.outR, count: frames)
     }
 
     /// The timed part of a callback: everything after input delivery.
     private func process() {
-        _ = chain.render(input: input)
+        _ = chain.render(input: input, output: output)
     }
 
     /// Render a whole signal, cycling through `blocks` as callback sizes.
     func run(_ l: [Float], _ r: [Float], blocks: [Int] = [512],
              onBlock: ((Int) -> Void)? = nil) -> (l: [Float], r: [Float]) {
-        precondition(l.count == r.count && blocks.allSatisfy { $0 > 0 && $0 <= chain.maxFrames })
+        precondition(l.count == r.count && blocks.allSatisfy { $0 > 0 && $0 <= Self.maxFrames })
         var oL = [Float](repeating: 0, count: l.count)
         var oR = oL
         l.withUnsafeBufferPointer { l in r.withUnsafeBufferPointer { r in
@@ -96,9 +100,9 @@ final class OfflineChain {
 
     /// Run one in-place stage by itself over a whole signal.
     static func runStage(_ l: [Float], _ r: [Float], block: Int = 512,
-                         _ process: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, Int) -> Void)
-        -> (l: [Float], r: [Float]) {
-        var l = l, r = r
+                         _ process: (UnsafeMutablePointer<Double>, UnsafeMutablePointer<Double>, Int) -> Void)
+        -> (l: [Double], r: [Double]) {
+        var l = l.map(Double.init), r = r.map(Double.init)
         l.withUnsafeMutableBufferPointer { l in r.withUnsafeMutableBufferPointer { r in
             for pos in stride(from: 0, to: l.count, by: block) {
                 process(l.baseAddress! + pos, r.baseAddress! + pos, min(block, l.count - pos))
@@ -112,6 +116,11 @@ final class OfflineChain {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
         let tick = Double(info.numer) / Double(info.denom) / 1e9
+        let sink = UnsafeMutablePointer<Float>.allocate(capacity: frames * 2)
+        defer { sink.deallocate() }
+        for ch in 0..<2 {
+            output[ch] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: sink + ch * frames)
+        }
         input[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 8),
                                mData: interleaved)
         return (0..<count).map { k in
