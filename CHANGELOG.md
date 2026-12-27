@@ -2,7 +2,30 @@
 
 ## Unreleased
 
+### Added
+- **Headroom modes** in the Pre row. *Auto* works as before, *Manual* is your
+  own setting, and the new *Adaptive* plays at full level and turns down only
+  when the music would clip. It then stays there until you change the preset or
+  press Reset Adaptive Trim, so loud passages never pump.
+- **Headroom settings** behind the gear in the Pre row: extra margin, the chain's
+  highest boost, and the peak level reached before the limiter.
+- **Output protection can be turned off.** Without the limiter there is no added
+  latency, and neutral settings pass samples through unchanged. Peaks over full
+  scale are then cut off. The limiter stays on by default.
+- **48 kHz reference design.** Filters normally change shape slightly with the
+  device's sample rate, by up to 0.65 dB for a typical 15-band headphone profile
+  and over 4 dB for a strong 16 kHz band. "Like at 48 kHz" keeps the 48 kHz curve
+  at every rate, to within 0.01 dB for those profiles. Off by default, stored
+  with presets, and written to exported files as a comment.
+- LIM and CLIP indicators beside the level meter, and a warning when a manual
+  preamp is too high for the curve.
+
 ### Fixed
+- **Auto preamp now covers everything that can raise the level**: GraphicEQ and
+  impulse responses, crossfeed, separate Left/Right and Mid/Side curves, very
+  narrow bands and boost below 20 Hz. It can therefore be lower than before: by
+  about 0.5 dB for a typical headphone profile with a low shelf, 1.5 dB more with
+  crossfeed, and by an impulse response's full gain.
 - **EQ applied at the wrong frequencies when the output device wasn't
   running at the rate the tap reports** (typically 48 kHz). Filters were
   designed for the tap's reported rate while audio ran at the device's: at

@@ -4,6 +4,28 @@
   headroom work. The findings below describe it. Kept for comparison.
 - [phase-1.md](phase-1.md): after moving the EQ and gains to double precision.
 - [phase-2.md](phase-2.md): after moving everything else, and fixing IR conversion.
+- [phase-3.md](phase-3.md): reference-rate design, headroom and output protection.
+
+## What Phase 3 changed
+
+| | Before | Phase 3 |
+|---|---|---|
+| 15-band profile at 192 kHz against its 48 kHz curve | 0.63 dB off | 0.01 dB (reference design) |
+| +12 dB at 16 kHz, 192 against 48 kHz | 4.2 dB off | 0.02 dB (reference design) |
+| Auto-preamp for a +6 dB impulse response | 0 dB | −6 dB |
+| Auto-preamp for +12 dB at 1015 Hz, Q 30 | 1 dB short | exact |
+| Auto-preamp for the headphone profile plus crossfeed | 2 dB short | exact |
+| Added latency with output protection off | not possible | 0 samples, output identical to input |
+
+Defaults keep the native design and the limiter, so latency is unchanged. A 15-band
+profile takes 17 µs per callback instead of 15, for metering and the final clamp;
+that is 0.6% of the deadline at 192 kHz. Fitting a 10-band profile takes under a
+millisecond on the main thread, once per edit.
+
+"Exact" is for sines. Music can peak higher than the estimate, which is what the
+margin setting and the limiter are for. Finding 4 is resolved; finding 3 (peaks
+between samples) is not. Band passes and cuts at 20 kHz are still poorly matched
+by the reference design; the tables include them.
 
 ## What Phase 2 changed
 
@@ -37,7 +59,7 @@ one in 16 is longer, because long IRs do part of their work in larger blocks.
 What remains is the rounding of the Float32 output, so findings 1, 5 and 7 are
 resolved. Very large bass edits still bend the waveform somewhat: 60 Hz from +12
 to −12 dB reaches 6×, down from 69× (48 kHz) and 355× (192 kHz). Edits now take
-up to 20 ms longer to settle. Findings 2, 3 and 4 are unchanged.
+up to 20 ms longer to settle. Findings 2, 3 and 4 were unchanged.
 
 ## Re-running it
 
@@ -87,7 +109,7 @@ better at 48 kHz). Converting them would gain little. *Converted in Phase 2.*
 below −0.13 dBFS, but the reconstructed signal reached +2.3 dBTP on a 12 kHz sine
 and +5.2 dBTP on loud noise.
 
-**4. Auto-preamp misses some boost.** It covers ordinary profiles to within
+**4. Auto-preamp misses some boost.** *Fixed in Phase 3.* It covers ordinary profiles to within
 0.03 dB. It misses 1 dB on a very narrow band (Q 30), nearly all of a band centred
 below 20 Hz, and all gain from GraphicEQ or an imported IR.
 

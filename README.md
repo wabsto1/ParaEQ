@@ -19,10 +19,11 @@ Built with SwiftUI and pure CoreAudio/Accelerate — no external dependencies.
 - **GraphicEQ mode**: variable-node curves rendered as 16384-tap minimum-phase FIR filters (cepstral method — no pre-ringing; the FIR stage adds ~11 ms, see FAQ)
 - **Convolution**: load impulse-response files (wav/aiff/…, up to 3 s, auto-resampled) through a partitioned FFT convolver
 - **Headphone crossfeed** (Chu Moy / Jan Meier style)
-- **Stereo balance** (slider or typed — `0`/`C`, `L20`, `R15`), master volume, auto- or manual **preamp** (anti-clipping)
+- **Stereo balance** (slider or typed — `0`/`C`, `L20`, `R15`), master volume, automatic, adaptive or manual **headroom** (anti-clipping)
 - **App Mixer**: per-application volume (−60…+6 dB) and mute, in a collapsible panel section — adjust one app without touching the rest
 - **Mic-based balance calibration**: a guided wizard plays a multitone test signal per channel while you hold each earcup to the Mac's microphone, detects it per-frequency (robust to fan/room noise), and applies the true L/R correction — catches worn cables, dirty plug contacts, and mismatched drivers
-- **Lookahead limiter** (5 ms lookahead, instant attack, smooth release) instead of a clipper
+- **Lookahead limiter** (5 ms lookahead, instant attack, smooth release) instead of a clipper, or no processing at all for zero added latency
+- **Same curve at every sample rate**: optional 48 kHz reference design for treble filters
 
 **Interface**
 - **Real-time spectrum analyzer**: pre-EQ (cyan) and post-EQ (orange) spectra drawn live behind the response curve — watch your EQ act on the actual program material
@@ -87,16 +88,16 @@ System audio → global process tap (.mutedWhenTapped, own PID excluded)
              → single IOProc:
                  [Mid/Side encode] → vDSP biquad cascades (per-channel coefficients)
                  → [minimum-phase FIR / convolution] → [crossfeed]
-                 → balance + volume → [calibration stimulus] → lookahead limiter
+                 → balance + volume → [calibration stimulus] → [lookahead limiter]
                  → output buffers
 ```
 
-Filter math is RBJ Audio-EQ-Cookbook biquads run in double precision through `vDSP_biquadmD`, with live edits smoothed over 20 ms. The response graph evaluates the same coefficients at the engine's actual sample rate.
+Filter math is RBJ Audio-EQ-Cookbook biquads run in double precision through `vDSP_biquadmD`, with live edits smoothed over 20 ms. The response graph evaluates the same coefficients at the engine's actual sample rate, optionally fitted to match their 48 kHz response.
 
 ## Testing
 
 ```bash
-swift test   # 130+ DSP/parser/logic tests: coefficients, slopes, limiter, FIR design, convolver, round-trips, spectrum calibration, undo history, calibration signal/detection/statistics, App Mixer policy
+swift test   # 210+ DSP/parser/logic tests: coefficients, slopes, limiter, FIR design, convolver, round-trips, spectrum calibration, undo history, calibration signal/detection/statistics, App Mixer policy
 ```
 
 **[User Guide](docs/USER-GUIDE.md)** (installation, permissions, every feature) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
