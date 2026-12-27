@@ -74,7 +74,7 @@ engine (global tap, other exceptions) keeps running unaffected.
 | `Sources/Limiter.swift` | Lookahead limiter (sliding-window minimum + exponential release) |
 | `Sources/Convolution.swift` | Min-phase FIR design (cepstral) + streaming partitioned convolver |
 | `Sources/Crossfeed.swift` | Channel modes, crossfeed processor |
-| `Sources/IRLoader.swift` | IR file loading/resampling via AVAudioFile |
+| `Sources/IRLoader.swift` | IR file decoding, and gain-preserving conversion to the engine rate |
 | `Sources/FrequencyResponse.swift` | Graph/auto-preamp math (same coefficients as audio) |
 | `Sources/Spectrum.swift` | Lock-free spectrum capture rings + Hann/FFT analysis (`SpectrumTap`) |
 | `Sources/EditHistory.swift` | Generic undo/redo stack with gesture coalescing |
@@ -194,6 +194,13 @@ These cost real debugging time; do not regress them.
     dismissal) and drive sliders with synthesized CGEvent mouse drags
     (`leftMouseDown`/`Dragged`/`Up`); a drag through the real gesture path
     exercises bindings, snapping, and debounce exactly like a user.
+16. **The tap's format is not the processing rate.** `kAudioTapPropertyFormat`
+    can keep reporting 48 kHz while the aggregate (and so the IOProc) runs at
+    the device's 44.1/88.2/96 kHz; Core Audio converts the tap to match.
+    Designing filters from the tap format shifted the whole curve by the rate
+    ratio. Create the aggregate first and use its nominal rate
+    (`AudioDeviceManager.processingSampleRate`). To check live, compare the
+    log's `Running: … Hz` with the growth of `callbacks=` × buffer size.
 
 ## DSP notes
 

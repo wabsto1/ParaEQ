@@ -137,8 +137,9 @@ final class AudioEngine {
     var crossfeedMode: CrossfeedMode = .off
     /// GraphicEQ curve (minimum-phase FIR stage); nil = off.
     var graphicEQNodes: [GraphicEQNode]?
-    /// Loaded impulse response(s) for convolution; nil = off.
-    var impulseResponse: [[Float]]?
+    /// Loaded impulse response for convolution, at its file's own rate
+    /// (startIO converts it to the engine rate); nil = off.
+    var impulseResponse: ImpulseResponse?
     var impulseResponseName: String?
     var isRunning = false
     /// A/B comparison: true = tonal stages skipped (volume/limiter stay).
@@ -175,6 +176,9 @@ final class AudioEngine {
     /// Which channel the calibration stimulus is playing on (.off = normal).
     private(set) var measureChannel: MeasureChannel = .off
     @ObservationIgnored private var spectrumTap: SpectrumTap?
+    /// Last engine-rate conversion of `impulseResponse`, so restarts at an
+    /// unchanged rate skip the resampling.
+    @ObservationIgnored private var convertedIR: (sampleRate: Double, taps: [[Float]])?
     @ObservationIgnored private let spectrumFreqs =
         FrequencyResponse.logFrequencies(count: 120)
     @ObservationIgnored private var history: EditHistory<EQEditState>!
@@ -277,8 +281,7 @@ final class AudioEngine {
             appGainPtr = .allocate(capacity: 16)
             appGainPtr!.initialize(repeating: 0, count: 16)
             preampLinearPtr = .allocate(capacity: 1)
-            if autoPreamp { computeAutoPreamp() }
-            preampLinearPtr!.initialize(to: powf(10.0, preamp / 20.0))
+            preampLinearPtr!.initialize(to: 1)
 
             let tapFormat = try createTap()
             // Seed by REALIZED order (C1/C2): slot i must line up with the
@@ -288,29 +291,39 @@ final class AudioEngine {
             for (i, ex) in realized.enumerated() where i < 16 {
                 (appGainPtr! + i).pointee = ex.gainLinear
             }
-            FrequencyResponse.sampleRate = tapFormat.mSampleRate
+            // Everything rate-dependent below needs the aggregate's rate, so
+            // the aggregate must exist first. Auto-preamp evaluates the
+            // response at that rate too.
+            try createAggregate(outputUID: output.uid)
+            let sampleRate = AudioDeviceManager.processingSampleRate(
+                aggregate: AudioDeviceManager.nominalSampleRate(aggregateID),
+                tap: tapFormat.mSampleRate)
+            FrequencyResponse.sampleRate = sampleRate
+            if autoPreamp { computeAutoPreamp() }
+            preampLinearPtr!.pointee = powf(10.0, preamp / 20.0)
             guard let eq = BiquadEQ(
                 bandsA: bands,
                 bandsB: channelMode == .linked ? nil : bandsB,
-                sampleRate: tapFormat.mSampleRate) else {
+                sampleRate: sampleRate) else {
                 throw EngineError.noAudioUnit
             }
             biquad = eq
-            try createAggregate(outputUID: output.uid)
+            errorMessage = nil      // startIO may report a non-fatal IR problem
             try startIO()
             activeOutputUID = output.uid
-            activeSampleRate = tapFormat.mSampleRate
+            activeSampleRate = sampleRate
             installSampleRateListener()
 
             isRunning = true
-            errorMessage = nil
+            // Catch a rate change that landed before the listener existed.
+            listenerQueue.async { [weak self] in self?.handleSampleRateChange() }
             UserDefaults.standard.set(true, forKey: "paraeq.wasRunning")
             activityToken = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .latencyCritical],
                 reason: "ParaEQ audio processing")
             startMeterTimer()
-            EngineLog.log(String(format: "Running: tap #%u agg #%u, %.0f Hz",
-                                 tapID, aggregateID, tapFormat.mSampleRate))
+            EngineLog.log(String(format: "Running: tap #%u agg #%u, %.0f Hz (tap format %.0f Hz)",
+                                 tapID, aggregateID, sampleRate, tapFormat.mSampleRate))
             scheduleStartWatchdog()
         } catch {
             teardown()
@@ -477,8 +490,15 @@ final class AudioEngine {
     private func startIO() throws {
         // FIR stage: explicit IR wins; otherwise GraphicEQ curve if set.
         var convolver: FIRConvolver?
-        if let irs = impulseResponse {
-            convolver = FIRConvolver(impulseResponses: irs)
+        if let ir = impulseResponse {
+            do {
+                let taps = try engineTaps(for: ir, sampleRate: biquad!.sampleRate)
+                convolver = FIRConvolver(impulseResponses: taps)
+            } catch {
+                // Run without the IR rather than with a wrong-rate filter.
+                errorMessage = "IR disabled: \(error.localizedDescription)"
+                EngineLog.log("IR conversion failed, running without it: \(error)")
+            }
         } else if let nodes = graphicEQNodes, !nodes.isEmpty {
             let fir = MinPhaseFIR.design(nodes: nodes, sampleRate: biquad!.sampleRate)
             convolver = FIRConvolver(impulseResponses: [fir])
@@ -617,6 +637,15 @@ final class AudioEngine {
         try check(AudioDeviceStart(aggregateID, procID))
     }
 
+    private func engineTaps(for ir: ImpulseResponse, sampleRate: Double) throws -> [[Float]] {
+        if let cached = convertedIR, cached.sampleRate == sampleRate { return cached.taps }
+        let taps = try IRLoader.taps(for: ir, targetSampleRate: sampleRate)
+        convertedIR = (sampleRate, taps)
+        EngineLog.log(String(format: "IR converted %.0f → %.0f Hz (%d taps)",
+                             ir.sampleRate, sampleRate, taps[0].count))
+        return taps
+    }
+
     // MARK: - Device-change handling
     //
     // Listeners live on a dedicated queue that the engine NEVER blocks.
@@ -684,11 +713,7 @@ final class AudioEngine {
     private func handleSampleRateChange() {
         let device = aggregateID
         guard device != kAudioObjectUnknown else { return }
-        var rate: Double = 0
-        var size = UInt32(MemoryLayout<Double>.size)
-        var addr = nominalRateAddress
-        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &rate) == noErr
-        else { return }
+        guard let rate = AudioDeviceManager.nominalSampleRate(device) else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isRunning, rate > 0,
                   abs(rate - self.activeSampleRate) > 0.5 else { return }
@@ -951,14 +976,16 @@ final class AudioEngine {
         scheduleSave()
     }
 
-    /// Load an impulse response audio file (resampled to the engine rate).
+    /// Load an impulse response audio file (converted to the engine rate when
+    /// the engine starts, and again whenever that rate changes).
     func loadImpulseResponse(url: URL) {
         do {
-            let rate = biquad?.sampleRate ?? FrequencyResponse.sampleRate
-            let irs = try IRLoader.load(url: url, targetSampleRate: rate)
-            impulseResponse = irs
+            let ir = try IRLoader.load(url: url)
+            impulseResponse = ir
+            convertedIR = nil
             impulseResponseName = url.lastPathComponent
-            EngineLog.log("Loaded IR '\(url.lastPathComponent)' (\(irs[0].count) taps)")
+            EngineLog.log(String(format: "Loaded IR '%@' (%d samples at %.0f Hz)",
+                                 url.lastPathComponent, ir.channels[0].count, ir.sampleRate))
             if isRunning { restart() }
         } catch {
             errorMessage = "IR load failed: \(error.localizedDescription)"
@@ -968,6 +995,7 @@ final class AudioEngine {
 
     func clearImpulseResponse() {
         impulseResponse = nil
+        convertedIR = nil
         impulseResponseName = nil
         if isRunning { restart() }
     }
