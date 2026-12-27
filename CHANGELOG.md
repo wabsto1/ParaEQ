@@ -31,6 +31,9 @@
   of being cut off.
 - A single invalid (NaN or infinite) sample from an app no longer silences
   the EQ until restart.
+- Meters and spectrum no longer keep running after the panel has been opened
+  once and closed again. They now stop whenever no ParaEQ window can be seen
+  (closed, minimized, hidden or fully covered) and resume when one appears.
 
 ### Changed
 - The parametric EQ, preamp, balance, volume and app mixer now work in double

@@ -108,9 +108,11 @@ final class AudioEngine {
     var preamp: Float = 0            // dB, auto-calculated or manual
     var autoPreamp: Bool = true
     var errorMessage: String?
+    /// Displayed levels and spectrum (dB per log-spaced bin). The meter timer
+    /// writes them only while a host view is visible: SwiftUI redraws hidden
+    /// windows too, so every write costs CPU (gotcha 19).
     var peakL: Float = 0
     var peakR: Float = 0
-    /// Live spectrum display (dB per log-spaced bin), fed by the meter timer.
     var showSpectrum = true
     var spectrumPre: [Float] = []
     var spectrumPost: [Float] = []
@@ -121,6 +123,8 @@ final class AudioEngine {
     var deviceListGeneration = 0
     /// Which channel the calibration stimulus is playing on (.off = normal).
     private(set) var measureChannel: MeasureChannel = .off
+    @ObservationIgnored private var visibleHosts = VisibleHosts()
+    @ObservationIgnored private var peakMeter = PeakMeter()
     @ObservationIgnored private var spectrumTap: SpectrumTap?
     /// Last engine-rate conversion of `impulseResponse`, so restarts at an
     /// unchanged rate skip the resampling.
@@ -308,8 +312,8 @@ final class AudioEngine {
         }
         isRunning = false
         activeOutputUID = nil
-        peakL = 0; peakR = 0
-        spectrumPre = []; spectrumPost = []
+        peakMeter = PeakMeter()
+        clearMeterDisplay()
         if rememberOff { UserDefaults.standard.set(false, forKey: "paraeq.wasRunning") }
         saveState()
     }
@@ -987,6 +991,37 @@ final class AudioEngine {
 
     // MARK: - Peak meter polling
 
+    /// Called by each view hosting the UI when it appears on or leaves the
+    /// screen. Main thread only.
+    func setHost(_ id: ObjectIdentifier, visible: Bool) {
+        switch visibleHosts.set(id, visible: visible) {
+        case .firstShown: publishMeters()   // don't wait for the next tick
+        case .lastHidden: clearMeterDisplay()
+        case nil: break
+        }
+    }
+
+    /// One meter tick: levels always advance (the status log needs them), the
+    /// display only while someone can see it.
+    func updateMeters(rawL: Float, rawR: Float) {
+        peakMeter.update(rawL: rawL, rawR: rawR)
+        if !visibleHosts.isEmpty { publishMeters() }
+    }
+
+    private func publishMeters() {
+        peakL = peakMeter.left
+        peakR = peakMeter.right
+        if showSpectrum, let tap = spectrumTap {
+            (spectrumPre, spectrumPost) = tap.analyze(frequencies: spectrumFreqs)
+        }
+    }
+
+    private func clearMeterDisplay() {
+        peakL = 0; peakR = 0
+        spectrumPre = []; spectrumPost = []
+        spectrumTap?.resetSmoothing()
+    }
+
     private func startMeterTimer() {
         meterTicks = 0
         // .common keeps meters/spectrum updating during menu tracking and
@@ -995,13 +1030,7 @@ final class AudioEngine {
             guard let self, let lp = self.peakLPtr, let rp = self.peakRPtr else { return }
             let rawL = lp.pointee; lp.pointee = 0
             let rawR = rp.pointee; rp.pointee = 0
-            self.peakL = max(rawL, self.peakL * 0.85)
-            self.peakR = max(rawR, self.peakR * 0.85)
-            if self.showSpectrum, let tap = self.spectrumTap {
-                let (pre, post) = tap.analyze(frequencies: self.spectrumFreqs)
-                self.spectrumPre = pre
-                self.spectrumPost = post
-            }
+            self.updateMeters(rawL: rawL, rawR: rawR)
             self.meterTicks += 1
             // Callbacks flowing again → future stalls get a fresh watchdog retry.
             if self.watchdogRetried, let ctx = self.ioCtx?.takeUnretainedValue(),
@@ -1010,7 +1039,7 @@ final class AudioEngine {
             }
             if self.meterTicks % 300 == 0, let ctx = self.ioCtx?.takeUnretainedValue() {
                 EngineLog.log(String(format: "status: callbacks=%llu peakL=%.3f peakR=%.3f apps=%d",
-                                     ctx.callbackCount, self.peakL, self.peakR,
+                                     ctx.callbackCount, self.peakMeter.left, self.peakMeter.right,
                                      self.appExceptions.count))
             }
         }
