@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **EQ applied at the wrong frequencies when the output device wasn't
+  running at the rate the tap reports** (typically 48 kHz). Filters were
+  designed for the tap's reported rate while audio ran at the device's: at
+  96 kHz a 3 kHz band landed near 6 kHz, at 44.1 kHz near 2.75 kHz. The
+  engine now designs every stage for the aggregate device's actual rate.
+- Auto-preamp is computed after the engine rate is known, not from the
+  previous session's rate.
+- Imported impulse responses are converted from the original file whenever
+  the engine rate changes, and keep their gain (resampling used to change
+  the level by the rate ratio, e.g. +0.7 dB for a 44.1 kHz IR at 48 kHz).
+
 ## 2.3.0 — 2026-07-09
 
 ### Changed

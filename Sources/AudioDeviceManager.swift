@@ -54,6 +54,31 @@ enum AudioDeviceManager {
         return deviceID
     }
 
+    /// Nominal sample rate of a device (or aggregate); nil if unavailable.
+    static func nominalSampleRate(_ deviceID: AudioDeviceID) -> Double? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Double = 0
+        var size = UInt32(MemoryLayout<Double>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate) == noErr
+        else { return nil }
+        return rate
+    }
+
+    /// The rate the DSP chain must be designed for. The IOProc runs at the
+    /// aggregate's rate, and Core Audio converts the tap to match it. The tap's
+    /// own format can report a different rate (seen: tap 48 kHz while the
+    /// device ran at 96 kHz), so it is only a fallback.
+    static func processingSampleRate(aggregate: Double?, tap: Double) -> Double {
+        for rate in [aggregate ?? 0, tap] where rate.isFinite && rate > 0 {
+            return rate
+        }
+        return 48000
+    }
+
     // MARK: - Private helpers
 
     private static func buildDevice(_ deviceID: AudioDeviceID) -> AudioDevice? {
