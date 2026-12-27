@@ -87,10 +87,6 @@ struct EQView: View {
         }
         .onChange(of: presetManager.customPresets.count) { _, _ in
             registerHotkeys()
-            // Another window may have deleted the selected one.
-            if !presetManager.allPresets.contains(where: { $0.id == selectedPresetID }) {
-                selectedPresetID = "flat"
-            }
         }
         .onChange(of: engine.activeBands.count) { _, _ in
             selectedBand = nil
@@ -100,9 +96,6 @@ struct EQView: View {
         }
         .onChange(of: engine.design) { _, newDesign in
             peakAbsDB = FrequencyResponse.peakAbsGainDB(for: engine.activeBands, design: newDesign)
-        }
-        .onChange(of: engine.keptPreset) { _, kept in
-            if let kept { selectedPresetID = kept.id }
         }
         .onChange(of: engine.deviceListGeneration) { _, _ in
             outputDevices = AudioDeviceManager.outputDevices()
@@ -468,7 +461,7 @@ struct EQView: View {
 
     // MARK: - Presets
 
-    @State private var selectedPresetID: String = "flat"
+    private var selectedPresetID: String { engine.selectedPresetID }
     @State private var showingSavePopover = false
     @State private var showingHeadroom = false
     @State private var showingAutoEQPicker = false
@@ -509,12 +502,9 @@ struct EQView: View {
     private var presetSection: some View {
         HStack {
             Text("Preset").frame(width: 50, alignment: .leading)
-            // Applied here, not in onChange: code also moves the selection, and
-            // must not replace the curve by doing so.
             Picker("", selection: Binding(
                 get: { selectedPresetID },
                 set: { newID in
-                    selectedPresetID = newID
                     if let preset = presetManager.allPresets.first(where: { $0.id == newID }) {
                         engine.applyPreset(preset)
                     }
@@ -562,7 +552,7 @@ struct EQView: View {
                             let preampVal: Float? = engine.headroomMode == .manual ? engine.preamp : nil
                             presetManager.save(name: name, bands: engine.activeBands, preamp: preampVal,
                                                referenceRate: engine.referenceRate)
-                            selectedPresetID = presetManager.customPresets.last!.id
+                            engine.markSaved(as: presetManager.customPresets.last!)
                             showingSavePopover = false
                         }
                         .buttonStyle(.borderedProminent)
@@ -604,7 +594,6 @@ struct EQView: View {
                                           bands: parsed.bands, preamp: parsed.preamp,
                                           reference: parsed.referenceRate.map { ReferenceRateInfo(sampleRate: $0) })
                     presetManager.addImported(preset)
-                    selectedPresetID = preset.id
                     engine.applyPreset(preset)
                 }
             }
@@ -622,7 +611,6 @@ struct EQView: View {
             if let selected = presetManager.customPresets.first(where: { $0.id == selectedPresetID }) {
                 Button {
                     presetManager.delete(selected)
-                    selectedPresetID = "flat"
                     engine.applyPreset(.flat)
                 } label: {
                     Image(systemName: "trash")
@@ -675,7 +663,6 @@ struct EQView: View {
             reference: parsed.referenceRate.map { ReferenceRateInfo(sampleRate: $0) }
         )
         presetManager.addImported(preset)
-        selectedPresetID = preset.id
         engine.applyPreset(preset)
     }
 
@@ -686,7 +673,6 @@ struct EQView: View {
         HotkeyManager.shared.onHotkey = { index in
             let all = presetManager.allPresets
             guard all.indices.contains(index) else { return }
-            selectedPresetID = all[index].id
             engine.applyPreset(all[index])
         }
     }
@@ -733,7 +719,6 @@ struct EQView: View {
                     ForEach(BandLayout.allCases) { layout in
                         Button(layout.name) {
                             engine.setLayout(layout)
-                            selectedPresetID = "flat"
                         }
                     }
                 }
@@ -805,7 +790,6 @@ struct EQView: View {
         HStack {
             Button("Reset") {
                 engine.applyPreset(.flat)
-                selectedPresetID = "flat"
             }
             .helpHint("Reset all bands to a flat 10-band layout")
             Toggle("Start at Login", isOn: Binding(

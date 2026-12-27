@@ -13,6 +13,7 @@ struct ParaEQApp: App {
         let presetManager = PresetManager()
         // Before the engine auto-resumes, which may need a device's preset.
         engine.presetLookup = { id in presetManager.allPresets.first { $0.id == id } }
+        engine.restoreSelectedPreset(from: presetManager.allPresets)
         _presetManager = State(initialValue: presetManager)
         _engine = State(initialValue: engine)
         _appMixer = State(initialValue: AppMixer(

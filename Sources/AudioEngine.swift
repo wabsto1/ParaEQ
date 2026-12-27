@@ -89,6 +89,8 @@ final class AudioEngine {
     var bypassed = false
     /// Resolves a preset ID to a preset (wired to the PresetManager by the UI).
     var presetLookup: ((String) -> EQPreset?)?
+    /// The preset the curve started from; edits don't change it.
+    private(set) var selectedPresetID = EQPreset.flat.id
     private var lastAutoProfileID: String?
 
     /// The band set currently shown/edited in the UI.
@@ -117,8 +119,6 @@ final class AudioEngine {
     /// The comparison going on, if any. Never saved.
     private(set) var comparison: ComparisonSetup?
     private(set) var comparisonReading = Comparison.Reading()
-    /// Latest preset taken over from a comparison, so the UI can select it.
-    private(set) var keptPreset: KeptPreset?
     /// Highest gain of the preamp-less tonal stages at any frequency, dB.
     private(set) var peakGainDB: Double = 0
     /// Rate the bands are meant for; nil = native, whatever the engine runs at.
@@ -803,8 +803,6 @@ final class AudioEngine {
         var heard: ComparisonSource { showingB ? b : a }
     }
 
-    struct KeptPreset: Equatable { var id: String, count: Int }
-
     static let comparisonOffsetRange: ClosedRange<Float> = -12...12
 
     /// Compare two sources, or change those being compared. The normal path
@@ -834,7 +832,6 @@ final class AudioEngine {
         endComparison()
         if case .preset(let preset) = heard {
             applyPreset(preset)
-            keptPreset = KeptPreset(id: preset.id, count: (keptPreset?.count ?? 0) + 1)
         }
     }
 
@@ -1110,6 +1107,7 @@ final class AudioEngine {
     private func adopt(_ preset: EQPreset) {
         // Presets can come from imported files, the AutoEQ browser, or
         // persisted JSON — sanitize before anything reaches coefficient math.
+        selectedPresetID = preset.id
         let newBands = EQBand.sanitized(preset.bands)
         bands = newBands
         bandsB = newBands
@@ -1125,7 +1123,25 @@ final class AudioEngine {
         resetTrim()     // it was found with the previous curve
     }
 
+    /// The current curve was saved as this preset.
+    func markSaved(as preset: EQPreset) {
+        selectedPresetID = preset.id
+        saveState()
+    }
+
+    /// At launch. Earlier versions saved only the curve, not which preset it
+    /// came from.
+    func restoreSelectedPreset(from presets: [EQPreset]) {
+        let saved = UserDefaults.standard.string(forKey: "paraeq.selectedPreset")
+        let preset = presets.first {
+            if let saved { return $0.id == saved }
+            return EQBand.sanitized($0.bands) == bands && $0.referenceRate == referenceRate
+        }
+        selectedPresetID = (preset ?? .flat).id
+    }
+
     func setLayout(_ layout: BandLayout) {
+        selectedPresetID = EQPreset.flat.id
         let countChanged = layout.frequencies.count != bands.count
             || layout.frequencies.count != bandsB.count
         bands = makeDefaultBands(layout)
@@ -1272,6 +1288,7 @@ final class AudioEngine {
         } else {
             UserDefaults.standard.removeObject(forKey: "paraeq.graphicEQ")
         }
+        UserDefaults.standard.set(selectedPresetID, forKey: "paraeq.selectedPreset")
         UserDefaults.standard.set(channelMode.rawValue, forKey: "paraeq.channelMode")
         UserDefaults.standard.set(crossfeedMode.rawValue, forKey: "paraeq.crossfeed")
         UserDefaults.standard.set(balance, forKey: "paraeq.balance")

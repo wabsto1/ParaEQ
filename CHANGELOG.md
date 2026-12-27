@@ -77,6 +77,8 @@
 - Presets: saving one in L/R or Mid/Side mode no longer overwrites the other
   channel's curve, the panel and the pop-out window no longer lose each other's
   presets, and choosing a band layout no longer falls back to 10 bands.
+- The selected preset is remembered. After a relaunch the menu used to say Flat,
+  whatever curve was loaded, and the panel and pop-out could disagree.
 - A preset pinned to a device is also applied when ParaEQ resumes by itself after
   login, and undo no longer skips back past it.
 - AutoEQ downloads work for headphones with spaces in their path.

@@ -376,7 +376,6 @@ final class ComparisonEngineTests: XCTestCase {
         engine.keepComparisonChoice()
         engine.endComparison()
         XCTAssertNil(engine.comparison)
-        XCTAssertNil(engine.keptPreset)
     }
 
     /// Presets are heard with the headroom they would get when applied.

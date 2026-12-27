@@ -446,3 +446,62 @@ final class HeadroomSettingsTests: XCTestCase {
         XCTAssertEqual(engine.preamp, before)
     }
 }
+
+final class SelectedPresetTests: XCTestCase {
+    private let presets = [EQPreset.flat, EQPreset(id: "mine", name: "Mine", bands: Profiles.headphone)]
+
+    private func clearSettings() {
+        for key in ["bands", "bandsB", "referenceRate", "selectedPreset", "headroomMode", "autoPreamp"] {
+            UserDefaults.standard.removeObject(forKey: "paraeq." + key)
+        }
+    }
+    override func setUp() { clearSettings() }
+    override func tearDown() { clearSettings() }
+
+    @MainActor
+    private func relaunch() -> AudioEngine {
+        let engine = AudioEngine()
+        engine.restoreSelectedPreset(from: presets)
+        return engine
+    }
+
+    @MainActor
+    func testSurvivesARelaunch() {
+        var engine = relaunch()
+        XCTAssertEqual(engine.selectedPresetID, "flat")
+        engine.applyPreset(presets[1])
+        engine.bands[0].gain += 1       // edited, but still based on it
+        engine.applyAllBands()
+        engine.saveState()
+        engine = relaunch()
+        XCTAssertEqual(engine.selectedPresetID, "mine")
+        XCTAssertNotEqual(engine.bands, presets[1].bands)
+
+        engine.setLayout(.thirtyOne)
+        XCTAssertEqual(relaunch().selectedPresetID, "flat")
+        XCTAssertEqual(relaunch().bands.count, 31)
+    }
+
+    /// Saving names the curve; it must not replace either channel's.
+    @MainActor
+    func testSavingSelectsWithoutApplying() {
+        var engine = relaunch()
+        engine.setChannelMode(.midSide)
+        defer { engine.setChannelMode(.linked); engine.saveState() }
+        engine.bandsB[0].gain = 5
+        engine.markSaved(as: presets[1])
+        engine = relaunch()
+        XCTAssertEqual(engine.selectedPresetID, "mine")
+        XCTAssertEqual(engine.bands, EQPreset.flat.bands)
+        XCTAssertEqual(engine.bandsB[0].gain, 5)
+    }
+
+    @MainActor
+    func testWithoutASavedSelection() {
+        relaunch().applyPreset(presets[1])
+        UserDefaults.standard.removeObject(forKey: "paraeq.selectedPreset")
+        XCTAssertEqual(relaunch().selectedPresetID, "mine", "recognized by its curve")
+        UserDefaults.standard.set("deleted", forKey: "paraeq.selectedPreset")
+        XCTAssertEqual(relaunch().selectedPresetID, "flat")
+    }
+}
