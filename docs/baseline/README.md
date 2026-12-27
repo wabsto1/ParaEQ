@@ -1,0 +1,88 @@
+# DSP baseline (Phase 0)
+
+What the DSP chain does today, measured before any precision or headroom work.
+Full tables: [measurements.md](measurements.md).
+
+## Re-running it
+
+- `swift test --filter BaselineTests`: regression guards, a few seconds.
+- `bash scripts/baseline.sh`: rewrites `measurements.md` from a release build,
+  in about a minute. Run it with nothing else busy, or the timings are unreliable.
+
+Neither needs an audio device or permission.
+
+## How it works
+
+`OfflineChain` (in `Tests/ParaEQTests/Harness`) feeds buffers through the real
+stage classes in the order `AudioEngine.startIO()` uses. The glue between stages
+(preamp, Mid/Side, bypass, volume) is a copy, because the engine keeps it in a
+private closure: **change both together**. `ReferenceDSP` holds independent
+double-precision versions to compare with; its EQ agrees with Apple's
+double-precision biquads to better than −215 dBFS. The references reuse the
+engine's filter coefficients, so they check how filters are run, not designed.
+
+## Environment
+
+| | |
+|---|---|
+| Stable release | v2.3.0 (`51d6f6d`): 143 tests, 0 failures |
+| Measured code | `c2061f4`, v2.3.0 plus the sample-rate fix. The DSP stage classes are identical in both |
+| Machine | MacBook Air (Mac16,13), Apple M4, 24 GB, on AC power |
+| Software | macOS 27.3, Xcode 27.3, Swift 6.4.4 |
+| Callback size | 512 frames |
+| Default added latency | 5 ms (limiter lookahead), also in bypass; an FIR stage adds 512 samples |
+
+## Findings
+
+**1. Single-precision EQ loses accuracy at low frequencies and high rates.**
+For a typical headphone profile the sweep residual is −87 dBFS at 48 kHz and
+−47 dBFS at 192 kHz, with input peaking at −12 dBFS. Two separate causes:
+
+- Rounding coefficients to Float shifts the response: 0.003 dB at 48 kHz,
+  0.32 dB at 192 kHz (at 20 Hz), and about 4 dB for narrow 20–40 Hz bands at 192 kHz.
+- Rounding in the arithmetic adds noise: −92 dBFS at 48 kHz, −74 dBFS at 192 kHz.
+
+This supports DSP-01: both need double precision. A flat EQ is not bit-exact
+either (about −90 dBFS at 48 kHz), because 0 dB bands still run as filters.
+
+**2. The convolver and crossfeed are already accurate** (−153 and −144 dBFS or
+better at 48 kHz). Converting them would gain little.
+
+**3. The limiter does not stop peaks between samples.** Output samples stay at or
+below −0.13 dBFS, but the reconstructed signal reached +2.3 dBTP on a 12 kHz sine
+and +5.2 dBTP on loud noise.
+
+**4. Auto-preamp misses some boost.** It covers ordinary profiles to within
+0.03 dB. It misses 1 dB on a very narrow band (Q 30), nearly all of a band centred
+below 20 Hz, and all gain from GraphicEQ or an imported IR.
+
+**5. One NaN or infinite input sample silences the EQ.** It stays in the filter
+memory, and output was still silent a second later. Bypass recovers.
+`testOneBadSampleDoesNotSilenceTheEQ` records this as an expected failure.
+
+**6. Long impulse responses can overrun at high rates.** A 0.5 s IR takes 41% of
+the callback deadline at 96 kHz but 159% at 192 kHz, which would drop out. The
+sample-rate fix makes this more likely: IRs are now resampled to the device's rate,
+so they have more taps. Before it, the same IR would have stayed at its 48 kHz
+length: cheaper, but with the wrong response. IRs are also cut at 131,072 taps
+(0.68 s at 192 kHz) without telling the user. The EQ is cheap: a 15-band
+profile has a p99 under 1% of the deadline up to 192 kHz.
+
+**7. Low-band edits bend the waveform.** Edits always reach the new response,
+including small ones. A 40 Hz edit takes about 40 ms to settle and briefly bends the
+waveform 24× (48 kHz) to 41× (192 kHz) more sharply than the steady tone, though
+the bend itself is small (−78 and −96 dBFS). Whether it is audible was not tested.
+
+## Issues the proposal asked to reproduce
+
+Both were reproduced on v2.3.0 and fixed in `c2061f4`, with tests in `SampleRateTests`:
+
+- **Imported IR rate:** the engine used the tap's 48 kHz even when the device ran
+  at another rate. Resampling also changed level, by +0.7 dB for a 44.1 kHz IR at 48 kHz.
+- **Auto-preamp initialization:** it was computed before the engine's rate was known.
+
+## Not measured
+
+- CPU, memory and power of the running app: these need it playing live audio.
+- IR playback, or any rate above 96 kHz, on a real device. Timings above are
+  offline and exclude Core Audio's own work.
