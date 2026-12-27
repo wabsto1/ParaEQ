@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+More accurate EQ at every sample rate, headroom and true-peak protection, a fair
+way to compare presets, and easier preset editing. Measurements, methods and
+limits are in [docs/baseline](docs/baseline/README.md).
+
+**When you update from 2.3.0**, your current curve, saved presets and limiter stay
+as they are. Two things can sound different: Auto preamp may be lower (see Fixed),
+and built-in presets and newly added profiles differ slightly in the treble when
+the device doesn't run at 48 kHz. You can go back to 2.3.0 and keep your settings:
+Adaptive headroom becomes Auto, True Peak becomes the plain limiter, and filters
+use their native design.
+
 ### Added
 - **Headroom modes** in the Pre row. *Auto* works as before, *Manual* is your
   own setting, and the new *Adaptive* plays at full level and turns down only
@@ -56,7 +67,7 @@
   the level by the rate ratio, e.g. +0.7 dB for a 44.1 kHz IR at 48 kHz).
 - Long impulse responses no longer overload playback at high sample rates.
   The convolver now uses vectorized real FFTs: a 0.5 s stereo IR at 192 kHz
-  takes about 3% of the available time instead of about 160%. GraphicEQ is
+  typically takes about 2% of the available time instead of about 160%. GraphicEQ is
   cheaper too. Latency is unchanged.
 - Live EQ edits are now really smoothed. They were meant to be, but the filter
   switched almost completely within one sample, which put a kink in the
@@ -100,6 +111,8 @@
 - Convolution, crossfeed and the limiter work in double precision too, so
   32-bit audio is left only at the input and the output.
 - Impulse response files with invalid samples are refused.
+- For developers: a small C target, `CAtomics`, provides two atomic operations, as
+  Swift's own need macOS 15. There are still no external dependencies.
 
 ## 2.3.0 — 2026-07-09
 
