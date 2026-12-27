@@ -60,7 +60,9 @@ below 20 Hz, and all gain from GraphicEQ or an imported IR.
 memory, and output was still silent a second later. Bypass recovers.
 `testOneBadSampleDoesNotSilenceTheEQ` records this as an expected failure.
 
-**6. Long impulse responses can overrun at high rates.** A 0.5 s IR takes 41% of
+**6. Long impulse responses can overrun at high rates.** *Fixed after this
+baseline by the vectorized convolver: the 192 kHz case below now takes about 2%.*
+A 0.5 s IR takes 41% of
 the callback deadline at 96 kHz but 159% at 192 kHz, which would drop out. The
 sample-rate fix makes this more likely: IRs are now resampled to the device's rate,
 so they have more taps. Before it, the same IR would have stayed at its 48 kHz

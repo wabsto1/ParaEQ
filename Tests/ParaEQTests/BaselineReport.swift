@@ -214,7 +214,7 @@ final class BaselineReport: XCTestCase {
                 _ = c.time(frames: 512, count: 20, input: noise)
                 let t = c.time(frames: 512, count: 150, input: noise).sorted()
                 let share = t[t.count / 2] / budget * 100
-                return f(share, 0) + "%" + (share >= 100 ? " **overruns**" : "") + (Double(taps) < fs * seconds ? " (cut to 131072 taps)" : "")
+                return f(share) + "%" + (share >= 100 ? " **overruns**" : "") + (Double(taps) < fs * seconds ? " (cut to 131072 taps)" : "")
             })
         }
         section("Cost of an imported impulse response",
