@@ -7,16 +7,20 @@ import CoreAudio
 /// (verified by Prototypes/MultiTapSpike). Channels are walked sequentially
 /// across buffers, so interleaved (one buffer, 2 channels) and planar (two
 /// buffers, 1 channel) layouts both work, matching the original staging loop.
+///
+/// This is where samples become Float64. Non-finite samples become silence:
+/// one NaN would otherwise live on in the filters' memory and mute the output.
 enum InputStaging {
     /// Stages the first stereo pair (global tap) into stageL/R, then adds
     /// each subsequent stereo pair (exception tap i) scaled by appGains[i].
+    /// The caller advances the ramps afterwards.
     /// Realtime-safe: no allocation, no locks. Returns frames staged
     /// (from the global pair, clamped to maxFrames).
     static func stage(
         inABL: UnsafeMutableAudioBufferListPointer,
-        stageL: UnsafeMutablePointer<Float>,
-        stageR: UnsafeMutablePointer<Float>,
-        appGains: UnsafePointer<Float>,
+        stageL: UnsafeMutablePointer<Double>,
+        stageR: UnsafeMutablePointer<Double>,
+        appGains: UnsafePointer<GainRamp>,
         maxFrames: Int
     ) -> Int {
         var frames = 0
@@ -29,13 +33,11 @@ enum InputStaging {
                 let pair = channel / 2
                 let dst = channel % 2 == 0 ? stageL : stageR
                 if pair == 0 {
-                    for f in 0..<bufFrames { dst[f] = data[f * n + ch] }
+                    for f in 0..<bufFrames { dst[f] = finite(data[f * n + ch]) }
                     frames = max(frames, bufFrames)
-                } else if pair - 1 < 16 {
-                    let g = appGains[pair - 1]
-                    if g != 0 {
-                        let count = min(bufFrames, frames)
-                        for f in 0..<count { dst[f] += g * data[f * n + ch] }
+                } else if pair - 1 < RenderChain.appSlots, !appGains[pair - 1].isSilent {
+                    appGains[pair - 1].forEach(min(bufFrames, frames)) { f, gain in
+                        dst[f] += gain * finite(data[f * n + ch])
                     }
                 }
                 channel += 1
@@ -48,4 +50,7 @@ enum InputStaging {
         }
         return frames
     }
+
+    @inline(__always)
+    private static func finite(_ x: Float) -> Double { x.isFinite ? Double(x) : 0 }
 }

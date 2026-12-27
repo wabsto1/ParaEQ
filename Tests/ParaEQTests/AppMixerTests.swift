@@ -34,19 +34,20 @@ final class InputStagingTests: XCTestCase {
         gains: [Float] = [],
         maxFrames: Int = 64
     ) -> (l: [Float], r: [Float], frames: Int) {
-        let sl = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
-        let sr = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+        let sl = UnsafeMutablePointer<Double>.allocate(capacity: maxFrames)
+        let sr = UnsafeMutablePointer<Double>.allocate(capacity: maxFrames)
         defer { sl.deallocate(); sr.deallocate() }
         sl.initialize(repeating: -99, count: maxFrames)   // poison: must be overwritten
         sr.initialize(repeating: -99, count: maxFrames)
-        var g = gains + [Float](repeating: 0, count: 16 - gains.count)
+        var g = (gains + [Float](repeating: 0, count: 16 - gains.count))
+            .map { GainRamp(Double($0), sampleRate: 48000) }
         var frames = 0
         withABL(buffers) { abl in
             frames = InputStaging.stage(
                 inABL: abl, stageL: sl, stageR: sr, appGains: &g, maxFrames: maxFrames)
         }
-        return (Array(UnsafeBufferPointer(start: sl, count: frames)),
-                Array(UnsafeBufferPointer(start: sr, count: frames)), frames)
+        return (UnsafeBufferPointer(start: sl, count: frames).map(Float.init),
+                UnsafeBufferPointer(start: sr, count: frames).map(Float.init), frames)
     }
 
     func testSingleInterleavedStereoBuffer() {
@@ -554,5 +555,28 @@ final class AppAudioDirectoryResyncTests: XCTestCase {
         }
         wait(for: [fired], timeout: 3.0)
         _ = mixer   // keep alive for the duration of the async refresh
+    }
+}
+
+// MARK: - App gain ramps
+
+final class AppGainRampTests: XCTestCase {
+    /// Both channels of an app's pair follow one ramp, and bad samples from
+    /// one app cannot poison the mix.
+    func testExceptionPairRampsBothChannelsAlike() {
+        var gains = [GainRamp](repeating: GainRamp(0, sampleRate: 200), count: 16)   // 4-frame ramp
+        gains[0].setTarget(1)
+        var global = [Float](repeating: 0, count: 12), app = [Float](repeating: 1, count: 12)
+        app[10] = .nan
+        var l = [Double](repeating: -9, count: 6), r = l
+        let abl = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(abl.unsafeMutablePointer) }
+        global.withUnsafeMutableBytes { g in app.withUnsafeMutableBytes { a in
+            abl[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 48, mData: g.baseAddress)
+            abl[1] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 48, mData: a.baseAddress)
+            XCTAssertEqual(InputStaging.stage(inABL: abl, stageL: &l, stageR: &r, appGains: gains, maxFrames: 6), 6)
+        } }
+        XCTAssertEqual(l, [0.25, 0.5, 0.75, 1, 1, 0])
+        XCTAssertEqual(r, [0.25, 0.5, 0.75, 1, 1, 1])
     }
 }

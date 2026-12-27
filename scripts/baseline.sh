@@ -1,16 +1,17 @@
 #!/bin/bash
-# Measure the DSP chain offline and write docs/baseline/measurements.md
-# (or the path given as $1). No audio device or permission needed.
+# Measure the DSP chain offline and write the tables to the path given as $1,
+# e.g. docs/baseline/phase-1.md. Also checks that rendering never allocates, which
+# only a release build can show. No audio device or permission needed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT="${1:-docs/baseline/measurements.md}"
+OUT="${1:?usage: scripts/baseline.sh <output.md>}"
 mkdir -p "$(dirname "$OUT")"
 BODY="$(mktemp)"
 trap 'rm -f "$BODY"' EXIT
 
 # A separate build folder keeps -enable-testing out of the app's release build.
 PARAEQ_BASELINE_OUT="$BODY" swift test -c release --scratch-path .build/baseline \
-    -Xswiftc -enable-testing --filter 'BaselineReport'
+    -Xswiftc -enable-testing --filter 'BaselineReport|testRenderingNeverAllocates'
 
 CHANGES="$(git status --porcelain -- Sources)"
 {

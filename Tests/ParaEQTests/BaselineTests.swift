@@ -1,9 +1,8 @@
 import XCTest
 @testable import ParaEQ
 
-/// Pins what the offline harness measures on the current engine, so the
-/// precision and headroom work has something to be compared against. Limits
-/// are regression guards set from measurements, not quality targets.
+/// Runs the whole render chain offline and compares it with double-precision
+/// references. docs/baseline has the numbers from before each phase.
 final class BaselineTests: XCTestCase {
     private func chain(_ edit: (inout OfflineChain.Config) -> Void) throws -> OfflineChain {
         var c = OfflineChain.Config()
@@ -13,11 +12,15 @@ final class BaselineTests: XCTestCase {
 
     // MARK: Transparency and latency
 
-    /// 0 dB bands still run as filters, so a flat EQ rounds slightly.
-    func testFlatChainIsNearlyTransparent() throws {
+    /// 0 dB bands still run as filters; at high rates a few samples in ten
+    /// thousand land on the neighbouring Float32 value.
+    func testFlatChainIsTransparent() throws {
         let x = Signals.noise(amplitude: 0.25, count: 48000)
-        let y = try chain { $0.limiter = false }.run(x, x)
-        XCTAssertLessThan(Metrics.residualDB(y.l, x.map(Double.init)), -86)   // measured −91
+        for fs in [48000.0, 192000] {
+            let y = try chain { $0.limiter = false; $0.sampleRate = fs }.run(x, x)
+            XCTAssertLessThan(Metrics.residualDB(y.l, x.map(Double.init)), -200, "\(fs)")
+            XCTAssertLessThan(Metrics.residualDB(y.r, x.map(Double.init)), -200, "\(fs)")
+        }
     }
 
     /// Bypass still passes through the limiter's delay line, and nothing else.
@@ -46,11 +49,10 @@ final class BaselineTests: XCTestCase {
             let y = try render(blocks)
             XCTAssertTrue(y.l == base.l && y.r == base.r, "\(blocks)")
         }
-        // vDSP rounds differently for one-frame callbacks, at the level of
-        // the EQ's own rounding noise.
+        // One-frame callbacks may round differently, far below audibility.
         let y = try render([1, 511, 37, 480, 1000])
-        XCTAssertLessThan(Metrics.residualDB(y.l, base.l.map(Double.init)), -90)
-        XCTAssertLessThan(Metrics.residualDB(y.r, base.r.map(Double.init)), -90)
+        XCTAssertLessThan(Metrics.residualDB(y.l, base.l.map(Double.init)), -140)
+        XCTAssertLessThan(Metrics.residualDB(y.r, base.r.map(Double.init)), -140)
     }
 
     // MARK: Numerical residual against double-precision references
@@ -63,18 +65,19 @@ final class BaselineTests: XCTestCase {
         XCTAssertLessThan(Metrics.dB(Metrics.rms(zip(a, b).map { $0 - $1 })), -200)
     }
 
-    /// Single precision loses accuracy as low bands meet high rates; these
-    /// limits sit about 5 dB above what was measured.
-    func testBiquadResidualAgainstDoubleReference() throws {
-        for (fs, limits) in [(48000.0, [-90.0, -82, -100]), (192000, [-68, -42, -85])] {
-            let n = Int(fs / 4)
-            let signals = [("noise", Signals.noise(amplitude: 0.25, count: n)),
-                           ("sweep", Signals.sweep(amplitude: 0.25, count: n, sampleRate: fs)),
-                           ("impulse", Signals.impulse(count: n))]
-            for ((name, x), limit) in zip(signals, limits) {
-                let y = try chain { $0.bands = Profiles.headphone; $0.limiter = false; $0.sampleRate = fs }.run(x, x)
-                let ref = ReferenceDSP.biquads(x, bands: Profiles.headphone, sampleRate: fs)
-                XCTAssertLessThan(Metrics.residualDB(y.l, ref), limit, "\(name) at \(fs)")
+    /// Every profile, rate and signal, including narrow 20 Hz bands at
+    /// 384 kHz. What remains is the rounding of the Float32 output.
+    func testEQMatchesDoubleReference() throws {
+        for (profile, bands) in Profiles.all {
+            for fs in [44100.0, 48000, 192000, 384000] {
+                let n = 24000
+                for (name, x) in [("noise", Signals.noise(amplitude: 0.25, count: n)),
+                                  ("sweep", Signals.sweep(amplitude: 0.25, count: n, sampleRate: fs)),
+                                  ("impulse", Signals.impulse(count: n))] {
+                    let y = try chain { $0.bands = bands; $0.limiter = false; $0.sampleRate = fs }.run(x, x)
+                    let ref = ReferenceDSP.biquads(x, bands: bands, sampleRate: fs)
+                    XCTAssertLessThan(Metrics.residualDB(y.l, ref), -140, "\(profile), \(name) at \(fs)")
+                }
             }
         }
     }
@@ -86,10 +89,10 @@ final class BaselineTests: XCTestCase {
         let y = try chain {
             $0.bands = Profiles.headphone; $0.bandsB = side; $0.midSide = true; $0.limiter = false
         }.run(l, r)
-        let m = ReferenceDSP.biquads(zip(l, r).map { ($0 + $1) / 2 }, bands: Profiles.headphone, sampleRate: 48000)
-        let s = ReferenceDSP.biquads(zip(l, r).map { ($0 - $1) / 2 }, bands: side, sampleRate: 48000)
-        XCTAssertLessThan(Metrics.residualDB(y.l, zip(m, s).map { $0 + $1 }), -93)   // measured −98
-        XCTAssertLessThan(Metrics.residualDB(y.r, zip(m, s).map { $0 - $1 }), -93)
+        let m = ReferenceDSP.biquads(zip(l, r).map { (Double($0) + Double($1)) / 2 }, bands: Profiles.headphone, sampleRate: 48000)
+        let s = ReferenceDSP.biquads(zip(l, r).map { (Double($0) - Double($1)) / 2 }, bands: side, sampleRate: 48000)
+        XCTAssertLessThan(Metrics.residualDB(y.l, zip(m, s).map { $0 + $1 }), -140)
+        XCTAssertLessThan(Metrics.residualDB(y.r, zip(m, s).map { $0 - $1 }), -140)
     }
 
     /// Run alone: in the full chain the EQ's rounding would hide theirs.
@@ -160,6 +163,21 @@ final class BaselineTests: XCTestCase {
         }
     }
 
+    /// A bass edit must not kink the waveform. Before coefficients glided,
+    /// these bent it 24 and 41 times more sharply than the tone itself.
+    func testBassEditsAreSmooth() throws {
+        for fs in [48000.0, 192000] {
+            let n = Int(fs) / 512 * 512, edit = n / 2 / 512 * 512
+            let x = Signals.sine(40, amplitude: 0.1, count: n, sampleRate: fs)
+            let c = try chain { $0.bands = [Profiles.band(40, 0, 1)]; $0.limiter = false; $0.sampleRate = fs }
+            let y = c.run(x, x) { if $0 == edit { c.eq.update(bands: [Profiles.band(40, 6, 1)]) } }.l
+            func bend(_ r: Range<Int>) -> Double {
+                r.map { abs(Double(y[$0 + 1]) - 2 * Double(y[$0]) + Double(y[$0 - 1])) }.max()!
+            }
+            XCTAssertLessThan(bend(edit - 1..<edit + Int(fs / 10)), 1.1 * bend(n - Int(fs / 10)..<n - 1), "\(fs)")
+        }
+    }
+
     // MARK: Output protection
 
     /// The limiter holds sample peaks; reconstructed peaks can still exceed
@@ -171,15 +189,15 @@ final class BaselineTests: XCTestCase {
         XCTAssertGreaterThan(Metrics.dB(Metrics.truePeak(y)), 2)
     }
 
-    /// Known issue: one NaN sample lodges in the EQ's filter memory and mutes
-    /// it. Delete the expected failure once that is fixed.
-    func testOneBadSampleDoesNotSilenceTheEQ() throws {
-        var x = Signals.sine(1000, amplitude: 0.25, count: 48000, sampleRate: 48000)
-        x[4800] = .nan
-        let y = try chain { $0.bands = Profiles.headphone }.run(x, x).l
-        XCTAssertTrue(y.allSatisfy(\.isFinite))
-        XCTExpectFailure("NaN stays in the biquad state") {
-            XCTAssertGreaterThan(Metrics.peak(Array(y[24000...])), 0.01)
+    /// A single one used to stay in the EQ's memory and mute it for good.
+    func testBadSamplesDoNotSilenceTheEQ() throws {
+        for bad in [Float.nan, .infinity, -.infinity] {
+            let clean = Signals.sine(1000, amplitude: 0.25, count: 48000, sampleRate: 48000)
+            var x = clean, silenced = clean
+            x[4800] = bad
+            silenced[4800] = 0
+            let y = try chain { $0.bands = Profiles.headphone }.run(x, x).l
+            XCTAssertEqual(y, try chain { $0.bands = Profiles.headphone }.run(silenced, silenced).l, "\(bad)")
         }
     }
 
